@@ -128,3 +128,98 @@ The standard system memory allocator suffered from lock contention and heap frag
 ### Implementation (2026-10-15)
 1. Configured `mimalloc` as the global allocator via `#[global_allocator] static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;`.
 2. Added [.cargo/config.toml](file:///Users/dominicfriend/github/dust/.cargo/config.toml) target configuration to support cross-compiling to `x86_64-unknown-linux-gnu`.
+
+---
+
+## 9. Leverage DirEntry::metadata() and Eliminate Duplicate Stat Syscalls
+**Status**: Planned  
+**Impact**: High  
+**Primary Files**: [src/dir_walker.rs](file:///Users/dominicfriend/github/dust/src/dir_walker.rs), [src/platform.rs](file:///Users/dominicfriend/github/dust/src/platform.rs), [src/node.rs](file:///Users/dominicfriend/github/dust/src/node.rs)
+
+### Problem
+1. In [process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs), the walker has access to `entry: &DirEntry`. For leaf files, it calls [build_node](file:///Users/dominicfriend/github/dust/src/node.rs) which calls `get_metadata(&dir, ...)`, triggering `path.symlink_metadata()`.
+   * **Windows**: Rust std’s `entry.metadata()` executes **zero system calls** because the metadata (`WIN32_FIND_DATAW`) is already cached in memory during directory iteration. Calling `path.symlink_metadata()` triggers a redundant `GetFileAttributesExW` syscall for every file.
+   * **Unix**: `entry.metadata()` uses `fstatat(dirfd, filename, AT_SYMLINK_NOFOLLOW)` relative to the parent directory descriptor, eliminating full-path ancestor traversal in the kernel VFS dentry cache.
+2. When filters like `--filter-modified-time`, `--filter-accessed-time`, or `--limit-filesystem` are active, [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) calls `get_metadata(path, ...)`, and then [build_node](file:///Users/dominicfriend/github/dust/src/node.rs) calls `get_metadata` a *second time* for the same entry, doubling filesystem operations per file.
+
+### Proposed Solution
+1. Extract metadata directly from `entry.metadata()` during [process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs).
+2. Pass pre-queried metadata into [build_node](file:///Users/dominicfriend/github/dust/src/node.rs) instead of re-statting the path.
+
+---
+
+## 10. Fast-Path Bypass & FxHashSet for Ignored Directories
+**Status**: Planned  
+**Impact**: Medium  
+**Primary Files**: [src/dir_walker.rs](file:///Users/dominicfriend/github/dust/src/dir_walker.rs)
+
+### Problem
+* [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) calls [is_ignored_path](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) for every entry.
+* `walk_data.ignore_directories` is a standard `std::collections::HashSet<PathBuf>`. When `-X / --ignore-directory` is not passed (the common case), the set is empty, but `walk_data.ignore_directories.contains(path)` still computes a SipHash over the bytes of every leaf path in the scan.
+
+### Proposed Solution
+1. Add an immediate early exit: `if walk_data.ignore_directories.is_empty() { return false; }`.
+2. Convert `ignore_directories` to [`FxHashSet`](https://crates.io/crates/rustc-hash) so that when ignore directories are active, hashing small paths avoids cryptographic hash overhead.
+
+---
+
+## 11. Eliminate Redundant Regex Evaluation in build_node
+**Status**: Planned  
+**Impact**: Low–Medium  
+**Primary Files**: [src/node.rs](file:///Users/dominicfriend/github/dust/src/node.rs)
+
+### Problem
+[process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) already checks `is_filtered_out_due_to_regex` and `is_filtered_out_due_to_invert_regex` in [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs). Any file that fails regex filtering is discarded before calling [build_node](file:///Users/dominicfriend/github/dust/src/node.rs). Inside [build_node](file:///Users/dominicfriend/github/dust/src/node.rs), the regex sets are re-evaluated against `&dir`, which is redundant for files.
+
+### Proposed Solution
+Guard or bypass the regex evaluation inside [build_node](file:///Users/dominicfriend/github/dust/src/node.rs) for leaf files where regex filtering has already executed.
+
+---
+
+## 12. Adopt FxHashMap in the Display Filtering Pipeline
+**Status**: Planned  
+**Impact**: Low–Medium  
+**Primary Files**: [src/filter.rs](file:///Users/dominicfriend/github/dust/src/filter.rs)
+
+### Problem
+[fill_remaining_lines](file:///Users/dominicfriend/github/dust/src/filter.rs) collects top-ranked nodes into `allowed_nodes: HashMap<&Path, &Node>`. As nodes are inserted and queried during tree rebuilding, standard SipHash is computed on `&Path` keys.
+
+### Proposed Solution
+Switch `allowed_nodes` to `FxHashMap<&Path, &Node>` to eliminate SipHash hashing overhead during display tree aggregation.
+
+---
+
+## 13. Memory Footprint Reduction via Box<Path> for Leaf Nodes
+**Status**: Planned  
+**Impact**: Medium  
+**Primary Files**: [src/node.rs](file:///Users/dominicfriend/github/dust/src/node.rs)
+
+### Problem
+[FileNode](file:///Users/dominicfriend/github/dust/src/node.rs) currently stores `name: PathBuf` (24 bytes: pointer, capacity, length). In large filesystems with millions of files, the unused capacity in `PathBuf` buffers consumes memory and increases allocator fragmentation.
+
+### Proposed Solution
+Store `name: Box<Path>` in [FileNode](file:///Users/dominicfriend/github/dust/src/node.rs). `Box<Path>` requires only 16 bytes (pointer and length), saving 8 bytes per file on the struct itself and shrinking heap allocation to the exact length of the path.
+
+---
+
+## 14. Abort on Panic in Release Profile
+**Status**: Planned  
+**Impact**: Low–Medium  
+**Primary Files**: [Cargo.toml](file:///Users/dominicfriend/github/dust/Cargo.toml)
+
+### Problem
+Default unwinding landing pads add binary bloat and instruction-cache overhead in CLI tools where errors are handled via `Result` and fatal bugs can terminate immediately.
+
+### Proposed Solution
+Add `panic = "abort"` to `[profile.release]` in [Cargo.toml](file:///Users/dominicfriend/github/dust/Cargo.toml).
+
+---
+
+## 15. Regular Dependency Maintenance
+**Status**: Implemented (2026-10-15)  
+**Impact**: Maintenance / Security / Performance  
+**Primary Files**: [Cargo.lock](file:///Users/dominicfriend/github/dust/Cargo.lock)
+
+### Implementation (2026-10-15)
+Ran `cargo update` and verified that all 26 updated minor/patch dependencies (`clap`, `clap_complete`, `rustc-hash`, `rustix`, `libc`, `crossbeam`, `serde_json`, `syn`, etc.) build cleanly and pass the full test suite across both host and `x86_64-unknown-linux-gnu` targets.
+
