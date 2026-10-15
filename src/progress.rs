@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     io::Write,
     path::Path,
     sync::{
@@ -8,7 +8,7 @@ use std::{
         mpsc::{self, RecvTimeoutError, Sender},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(not(target_has_atomic = "64"))]
@@ -83,18 +83,83 @@ pub struct RuntimeErrors {
 
 /* -------------------------------------------------------------------------- */
 
-fn format_preparing_str(prog_char: char, data: &PAtomicInfo, output_display: &str) -> String {
-    let path_in = data.current_path.get();
-    let size = human_readable_number(data.total_file_size.load(ORDERING), output_display);
-    format!("Preparing: {path_in} {size} ... {prog_char}")
+#[derive(Debug)]
+pub struct RateEstimator {
+    history: VecDeque<(Instant, usize)>,
+    window: Duration,
+    last_files: usize,
+    last_path: String,
+    last_state: u8,
 }
 
-fn format_indexing_str(prog_char: char, data: &PAtomicInfo, output_display: &str) -> String {
-    let path_in = data.current_path.get();
-    let file_count = data.num_files.load(ORDERING);
+impl RateEstimator {
+    pub fn new(window: Duration) -> Self {
+        Self {
+            history: VecDeque::new(),
+            window,
+            last_files: 0,
+            last_path: String::new(),
+            last_state: Operation::INDEXING,
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        now: Instant,
+        current_path: &str,
+        current_state: u8,
+        current_files: usize,
+    ) -> usize {
+        if current_files < self.last_files
+            || (!self.last_path.is_empty() && current_path != self.last_path)
+            || (self.last_state == Operation::PREPARING && current_state == Operation::INDEXING)
+        {
+            self.history.clear();
+            self.last_path = current_path.to_string();
+        } else if self.last_path.is_empty() {
+            self.last_path = current_path.to_string();
+        }
+        self.last_files = current_files;
+        self.last_state = current_state;
+
+        self.history.push_back((now, current_files));
+
+        while self.history.len() > 2 && now.duration_since(self.history[1].0) >= self.window {
+            self.history.pop_front();
+        }
+
+        if let Some(&(oldest_time, oldest_files)) = self.history.front() {
+            let elapsed = now.duration_since(oldest_time).as_secs_f64();
+            if elapsed > 0.05 {
+                let files_delta = current_files.saturating_sub(oldest_files);
+                return (files_delta as f64 / elapsed).round() as usize;
+            }
+        }
+        0
+    }
+}
+
+fn format_preparing_str(
+    prog_char: char,
+    data: &PAtomicInfo,
+    output_display: &str,
+    current_path: &str,
+) -> String {
     let size = human_readable_number(data.total_file_size.load(ORDERING), output_display);
-    let file_str = format!("{file_count} files, {size}");
-    format!("Indexing: {path_in} {file_str} ... {prog_char}")
+    format!("Preparing: {current_path} {size} ... {prog_char}")
+}
+
+fn format_indexing_str(
+    prog_char: char,
+    data: &PAtomicInfo,
+    output_display: &str,
+    current_path: &str,
+    file_count: usize,
+    files_per_sec: usize,
+) -> String {
+    let size = human_readable_number(data.total_file_size.load(ORDERING), output_display);
+    let file_str = format!("{file_count} files ({files_per_sec} files/s), {size}");
+    format!("Indexing: {current_path} {file_str} ... {prog_char}")
 }
 
 pub struct PIndicator {
@@ -120,6 +185,13 @@ impl PIndicator {
             let mut progress_char_i: usize = 0;
             let mut stderr = std::io::stderr();
             let mut msg = "".to_string();
+            let mut rate_estimator = RateEstimator::new(Duration::from_millis(1500));
+            rate_estimator.update(
+                Instant::now(),
+                &data.current_path.get(),
+                data.state.load(ORDERING),
+                data.num_files.load(ORDERING),
+            );
 
             // While the timeout triggers we go round the loop
             // If we disconnect or the sender sends its message we exit the while loop
@@ -131,9 +203,31 @@ impl PIndicator {
                 write!(stderr, "{clear}").unwrap();
                 let prog_char = PROGRESS_CHARS[progress_char_i];
 
-                msg = match data.state.load(ORDERING) {
-                    Operation::INDEXING => format_indexing_str(prog_char, &data, &output_display),
-                    Operation::PREPARING => format_preparing_str(prog_char, &data, &output_display),
+                let state = data.state.load(ORDERING);
+                let current_path = data.current_path.get();
+                let current_files = data.num_files.load(ORDERING);
+                let files_per_sec = rate_estimator.update(
+                    Instant::now(),
+                    &current_path,
+                    state,
+                    current_files,
+                );
+
+                msg = match state {
+                    Operation::INDEXING => format_indexing_str(
+                        prog_char,
+                        &data,
+                        &output_display,
+                        &current_path,
+                        current_files,
+                        files_per_sec,
+                    ),
+                    Operation::PREPARING => format_preparing_str(
+                        prog_char,
+                        &data,
+                        &output_display,
+                        &current_path,
+                    ),
                     _ => panic!("Unknown State"),
                 };
 
@@ -157,5 +251,102 @@ impl PIndicator {
             stop_handler.send(()).unwrap();
             thread.join().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_indexing_str() {
+        let data = PAtomicInfo::default();
+        data.total_file_size.store(1024 * 1024 * 5, ORDERING);
+        let s = format_indexing_str('-', &data, "si", "/tmp/test", 1234, 567);
+        assert_eq!(s, "Indexing: /tmp/test 1234 files (567 files/s), 5.2M ... -");
+    }
+
+    #[test]
+    fn test_format_preparing_str() {
+        let data = PAtomicInfo::default();
+        data.total_file_size.store(1024 * 1024 * 5, ORDERING);
+        let s = format_preparing_str('/', &data, "si", "/tmp/test");
+        assert_eq!(s, "Preparing: /tmp/test 5.2M ... /");
+    }
+
+    #[test]
+    fn test_rate_estimator_basic() {
+        let mut estimator = RateEstimator::new(Duration::from_millis(1500));
+        let t0 = Instant::now();
+
+        // Initial update with no elapsed time
+        let rate0 = estimator.update(t0, "/test", Operation::INDEXING, 0);
+        assert_eq!(rate0, 0);
+
+        // After 500ms, 500 files processed -> 1000 files/s
+        let t1 = t0 + Duration::from_millis(500);
+        let rate1 = estimator.update(t1, "/test", Operation::INDEXING, 500);
+        assert_eq!(rate1, 1000);
+
+        // After 1000ms, 1500 files processed -> 1500 files / 1.0s = 1500 files/s
+        let t2 = t0 + Duration::from_millis(1000);
+        let rate2 = estimator.update(t2, "/test", Operation::INDEXING, 1500);
+        assert_eq!(rate2, 1500);
+
+        // After 2000ms, 3000 files processed -> rolling window drops t0 (kept t1 @ 500ms).
+        // Elapsed = 2000 - 500 = 1500ms. Delta files = 3000 - 500 = 2500. Rate = 2500 / 1.5 = 1667
+        let t3 = t0 + Duration::from_millis(2000);
+        let rate3 = estimator.update(t3, "/test", Operation::INDEXING, 3000);
+        assert_eq!(rate3, 1667);
+    }
+
+    #[test]
+    fn test_rate_estimator_reset_on_path_change() {
+        let mut estimator = RateEstimator::new(Duration::from_millis(1500));
+        let t0 = Instant::now();
+        estimator.update(t0, "/dir_a", Operation::INDEXING, 0);
+
+        let t1 = t0 + Duration::from_millis(500);
+        let rate1 = estimator.update(t1, "/dir_a", Operation::INDEXING, 1000);
+        assert_eq!(rate1, 2000);
+
+        // Path change resets history
+        let t2 = t1 + Duration::from_millis(100);
+        let rate2 = estimator.update(t2, "/dir_b", Operation::INDEXING, 10);
+        assert_eq!(rate2, 0);
+    }
+
+    #[test]
+    fn test_rate_estimator_reset_on_filecount_drop() {
+        let mut estimator = RateEstimator::new(Duration::from_millis(1500));
+        let t0 = Instant::now();
+        estimator.update(t0, "/dir_a", Operation::INDEXING, 100);
+
+        let t1 = t0 + Duration::from_millis(500);
+        let rate1 = estimator.update(t1, "/dir_a", Operation::INDEXING, 1000);
+        assert_eq!(rate1, 1800);
+
+        // Filecount drop indicates reset
+        let t2 = t1 + Duration::from_millis(100);
+        let rate2 = estimator.update(t2, "/dir_a", Operation::INDEXING, 0);
+        assert_eq!(rate2, 0);
+    }
+
+    #[test]
+    fn test_rate_estimator_stalled() {
+        let mut estimator = RateEstimator::new(Duration::from_millis(1000));
+        let t0 = Instant::now();
+        estimator.update(t0, "/dir_a", Operation::INDEXING, 0);
+
+        let t1 = t0 + Duration::from_millis(500);
+        let rate1 = estimator.update(t1, "/dir_a", Operation::INDEXING, 500);
+        assert_eq!(rate1, 1000);
+
+        // Stalled: no new files for over 1000ms
+        let t2 = t0 + Duration::from_millis(1600);
+        let _ = estimator.update(t2, "/dir_a", Operation::INDEXING, 500);
+        let t3 = t0 + Duration::from_millis(2200);
+        let rate3 = estimator.update(t3, "/dir_a", Operation::INDEXING, 500);
+        assert_eq!(rate3, 0);
     }
 }
