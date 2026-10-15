@@ -87,17 +87,17 @@ fn build_by_all_file_types<'a>(
     by_filetime: &Option<FileTime>,
 ) {
     for node in top_level_nodes {
-        if node.name.is_file() {
-            let ext = node.name.extension();
+        if node.is_file() {
+            let ext = node.name().extension();
             let cumulative_size = counter.entry(ext).or_default();
             if by_filetime.is_some() {
                 // 'size' is a timestamp, summing them is meaningless
-                *cumulative_size = (*cumulative_size).max(node.size);
+                *cumulative_size = (*cumulative_size).max(node.size());
             } else {
-                *cumulative_size += node.size;
+                *cumulative_size += node.size();
             }
         }
-        build_by_all_file_types(&node.children, counter, by_filetime)
+        build_by_all_file_types(node.children(), counter, by_filetime)
     }
 }
 
@@ -106,13 +106,11 @@ mod tests {
     use super::*;
 
     fn file_node(name: &str, size: u64) -> Node {
-        Node {
+        Node::File(crate::node::FileNode {
             name: PathBuf::from(name),
             size,
-            children: vec![],
             inode_device: None,
-            depth: 1,
-        }
+        })
     }
 
     #[test]

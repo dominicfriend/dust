@@ -6,7 +6,6 @@ use crate::config::DAY_SECONDS;
 
 use crate::dir_walker::Operator;
 use crate::platform;
-use regex::Regex;
 
 pub fn simplify_dir_names<P: AsRef<Path>>(dirs: &[P]) -> HashSet<PathBuf> {
     let mut top_level_names: HashSet<PathBuf> = HashSet::with_capacity(dirs.len());
@@ -78,13 +77,16 @@ pub fn canonicalize_absolute_path(path: PathBuf) -> PathBuf {
     }
 }
 
-pub fn is_filtered_out_due_to_regex(filter_regex: &[Regex], dir: &Path) -> bool {
-    if filter_regex.is_empty() {
-        false
-    } else {
-        filter_regex
-            .iter()
-            .all(|f| !f.is_match(&dir.as_os_str().to_string_lossy()))
+pub fn is_filtered_out_due_to_regex(filter_regex: Option<&regex::RegexSet>, dir: &Path) -> bool {
+    match filter_regex {
+        None => false,
+        Some(set) => {
+            let matched = match dir.to_str() {
+                Some(s) => set.is_match(s),
+                None => set.is_match(&dir.to_string_lossy()),
+            };
+            !matched
+        }
     }
 }
 
@@ -102,10 +104,17 @@ pub fn is_filtered_out_due_to_file_time(
     }
 }
 
-pub fn is_filtered_out_due_to_invert_regex(filter_regex: &[Regex], dir: &Path) -> bool {
-    filter_regex
-        .iter()
-        .any(|f| f.is_match(&dir.as_os_str().to_string_lossy()))
+pub fn is_filtered_out_due_to_invert_regex(
+    filter_regex: Option<&regex::RegexSet>,
+    dir: &Path,
+) -> bool {
+    match filter_regex {
+        None => false,
+        Some(set) => match dir.to_str() {
+            Some(s) => set.is_match(s),
+            None => set.is_match(&dir.to_string_lossy()),
+        },
+    }
 }
 
 fn is_a_parent_of<P: AsRef<Path>>(parent: P, child: P) -> bool {

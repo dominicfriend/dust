@@ -14,7 +14,6 @@ use crate::utils::is_filtered_out_due_to_file_time;
 use crate::utils::is_filtered_out_due_to_invert_regex;
 use crate::utils::is_filtered_out_due_to_regex;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use regex::Regex;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -37,8 +36,8 @@ pub enum Operator {
 
 pub struct WalkData<'a> {
     pub ignore_directories: HashSet<PathBuf>,
-    pub filter_regex: &'a [Regex],
-    pub invert_filter_regex: &'a [Regex],
+    pub filter_regex: Option<&'a regex::RegexSet>,
+    pub invert_filter_regex: Option<&'a regex::RegexSet>,
     pub allowed_filesystems: HashSet<u64>,
     pub filter_modified_time: Option<(Operator, i64)>,
     pub filter_accessed_time: Option<(Operator, i64)>,
@@ -121,69 +120,77 @@ pub fn walk_it(dirs: HashSet<PathBuf>, walk_data: &WalkData) -> Vec<Node> {
             .store(Operation::PREPARING, ORDERING);
 
         let mut outer_children = std::mem::take(&mut *outer.children.lock().unwrap());
-        if let Some(node) = outer_children.pop()
-            && let Some(cleaned) = clean_inodes(node, &mut inodes, walk_data)
+        if let Some(mut node) = outer_children.pop()
+            && clean_inodes_in_place(&mut node, &mut inodes, walk_data)
         {
-            top_level_nodes.push(cleaned);
+            top_level_nodes.push(node);
         }
     }
     top_level_nodes
 }
 
 // Remove files which have the same inode, we don't want to double count them.
-fn clean_inodes(x: Node, inodes: &mut FxHashSet<(u64, u64)>, walk_data: &WalkData) -> Option<Node> {
+fn clean_inodes_in_place(
+    x: &mut Node,
+    inodes: &mut FxHashSet<(u64, u64)>,
+    walk_data: &WalkData,
+) -> bool {
     if !walk_data.use_apparent_size
-        && let Some(id) = x.inode_device
+        && let Some(id) = x.inode_device()
         && !inodes.insert(id)
     {
-        return None;
+        return false;
     }
 
-    // Sort Nodes so iteration order is predictable
-    let mut tmp: Vec<_> = x.children;
-    tmp.sort_by(sort_by_inode);
-    let new_children: Vec<_> = tmp
-        .into_iter()
-        .filter_map(|c| clean_inodes(c, inodes, walk_data))
-        .collect();
+    let self_size = x.size();
+    if let Some(children) = x.children_mut() {
+        children.sort_by(sort_by_inode);
+        children.retain_mut(|c| clean_inodes_in_place(c, inodes, walk_data));
 
-    let actual_size = if walk_data.by_filetime.is_some() {
-        // If by_filetime is Some, directory 'size' is the maximum filetime among child files instead of disk size
-        new_children
-            .iter()
-            .map(|c| c.size)
-            .chain(std::iter::once(x.size))
-            .max()
-            .unwrap_or(0)
+        let actual_size = if walk_data.by_filetime.is_some() {
+            children
+                .iter()
+                .map(|c| c.size())
+                .chain(std::iter::once(self_size))
+                .max()
+                .unwrap_or(0)
+        } else {
+            self_size + children.iter().map(|c| c.size()).sum::<u64>()
+        };
+        x.set_size(actual_size);
+    }
+
+    true
+}
+
+#[cfg(test)]
+fn clean_inodes(
+    mut x: Node,
+    inodes: &mut FxHashSet<(u64, u64)>,
+    walk_data: &WalkData,
+) -> Option<Node> {
+    if clean_inodes_in_place(&mut x, inodes, walk_data) {
+        Some(x)
     } else {
-        // If by_filetime is None, directory 'size' is the sum of disk sizes or file counts of child files
-        x.size + new_children.iter().map(|c| c.size).sum::<u64>()
-    };
-
-    Some(Node {
-        name: x.name,
-        size: actual_size,
-        children: new_children,
-        inode_device: x.inode_device,
-        depth: x.depth,
-    })
+        None
+    }
 }
 
 fn sort_by_inode(a: &Node, b: &Node) -> std::cmp::Ordering {
     // Sorting by inode is quicker than by sorting by name/size
-    match (a.inode_device, b.inode_device) {
+    match (a.inode_device(), b.inode_device()) {
         (Some(x), Some(y)) => {
             if x.0 != y.0 {
                 x.0.cmp(&y.0)
             } else if x.1 != y.1 {
                 x.1.cmp(&y.1)
             } else {
-                a.name.cmp(&b.name)
+                a.name().cmp(b.name())
             }
         }
         (Some(_), None) => Ordering::Greater,
         (None, Some(_)) => Ordering::Less,
-        (None, None) => a.name.cmp(&b.name),
+        (None, None) => a.name().cmp(b.name()),
     }
 }
 
@@ -193,14 +200,9 @@ fn is_ignored_path(path: &Path, walk_data: &WalkData) -> bool {
         return true;
     }
 
-    // Entry is inside an ignored absolute path
-    // Absolute paths should be canonicalized before being added to `WalkData.ignore_directories`
+    // Path prefix check without canonicalizing every leaf file
     for ignored_path in walk_data.ignore_directories.iter() {
-        if !ignored_path.is_absolute() {
-            continue;
-        }
-        let absolute_entry_path = std::fs::canonicalize(path).unwrap_or_default();
-        if absolute_entry_path.starts_with(ignored_path) {
+        if path.starts_with(ignored_path) {
             return true;
         }
     }
@@ -208,29 +210,45 @@ fn is_ignored_path(path: &Path, walk_data: &WalkData) -> bool {
     false
 }
 
-fn ignore_file(entry: &DirEntry, walk_data: &WalkData) -> bool {
-    if is_ignored_path(&entry.path(), walk_data) {
+fn ignore_file(
+    path: &Path,
+    file_type: &fs::FileType,
+    is_dot_file: bool,
+    walk_data: &WalkData,
+) -> bool {
+    if is_dot_file && walk_data.ignore_hidden {
         return true;
     }
 
-    let is_dot_file = entry.file_name().to_str().unwrap_or("").starts_with('.');
-    let follow_links = walk_data.follow_links && entry.file_type().is_ok_and(|ft| ft.is_symlink());
+    if is_ignored_path(path, walk_data) {
+        return true;
+    }
+
+    let is_symlink = file_type.is_symlink();
+    let follow_links = walk_data.follow_links && is_symlink;
 
     if !walk_data.allowed_filesystems.is_empty() {
-        let size_inode_device = get_metadata(entry.path(), false, follow_links);
+        let size_inode_device = get_metadata(path, false, follow_links);
         if let Some((_size, Some((_id, dev)), _gunk)) = size_inode_device
             && !walk_data.allowed_filesystems.contains(&dev)
         {
             return true;
         }
     }
+
+    let is_file = if is_symlink && follow_links {
+        path.is_file()
+    } else {
+        file_type.is_file()
+    };
+
     if walk_data.filter_accessed_time.is_some()
         || walk_data.filter_modified_time.is_some()
         || walk_data.filter_changed_time.is_some()
     {
-        let size_inode_device = get_metadata(entry.path(), false, follow_links);
+        let size_inode_device = get_metadata(path, false, follow_links);
         if let Some((_, _, (modified_time, accessed_time, changed_time))) = size_inode_device
-            && entry.path().is_file()
+            && is_file
             && [
                 (&walk_data.filter_modified_time, modified_time),
                 (&walk_data.filter_accessed_time, accessed_time),
@@ -245,22 +263,15 @@ fn ignore_file(entry: &DirEntry, walk_data: &WalkData) -> bool {
         }
     }
 
-    // Keeping `walk_data.filter_regex.is_empty()` is important for performance reasons, it stops unnecessary work
-    if !walk_data.filter_regex.is_empty()
-        && entry.path().is_file()
-        && is_filtered_out_due_to_regex(walk_data.filter_regex, &entry.path())
-    {
+    if is_file && is_filtered_out_due_to_regex(walk_data.filter_regex, path) {
         return true;
     }
 
-    if !walk_data.invert_filter_regex.is_empty()
-        && entry.path().is_file()
-        && is_filtered_out_due_to_invert_regex(walk_data.invert_filter_regex, &entry.path())
-    {
+    if is_file && is_filtered_out_due_to_invert_regex(walk_data.invert_filter_regex, path) {
         return true;
     }
 
-    is_dot_file && walk_data.ignore_hidden
+    false
 }
 
 fn walk_dir<'scope>(
@@ -320,18 +331,37 @@ fn walk_dir<'scope>(
                 children.reserve(collected.len());
             }
 
-            let file_nodes: Vec<Node> = collected
-                .into_par_iter()
-                .filter_map(|r| match r {
-                    Ok(entry) => process_entry(scope, &pending, &entry, walk_data),
-                    Err(failed) => {
-                        record_error(&failed, &pending.dir, walk_data);
-                        None
-                    }
-                })
-                .collect();
+            const PAR_ITER_THRESHOLD: usize = 128;
+
+            let file_nodes: Vec<Node> = if collected.len() >= PAR_ITER_THRESHOLD {
+                collected
+                    .into_par_iter()
+                    .filter_map(|r| match r {
+                        Ok(entry) => process_entry(scope, &pending, &entry, walk_data),
+                        Err(failed) => {
+                            record_error(&failed, &pending.dir, walk_data);
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                collected
+                    .into_iter()
+                    .filter_map(|r| match r {
+                        Ok(entry) => process_entry(scope, &pending, &entry, walk_data),
+                        Err(failed) => {
+                            record_error(&failed, &pending.dir, walk_data);
+                            None
+                        }
+                    })
+                    .collect()
+            };
 
             if !file_nodes.is_empty() {
+                let count = file_nodes.len();
+                let size: u64 = file_nodes.iter().map(|n| n.size()).sum();
+                walk_data.progress_data.num_files.fetch_add(count, ORDERING);
+                walk_data.progress_data.total_file_size.fetch_add(size, ORDERING);
                 pending.children.lock().unwrap().extend(file_nodes);
             }
             break;
@@ -355,10 +385,20 @@ fn process_entry<'scope>(
     entry: &DirEntry,
     walk_data: &'scope WalkData<'scope>,
 ) -> Option<Node> {
-    if ignore_file(entry, walk_data) {
+    let file_name = entry.file_name();
+    let is_dot_file = file_name.as_encoded_bytes().starts_with(b".");
+    if is_dot_file && walk_data.ignore_hidden {
         return None;
     }
-    let data = entry.file_type().ok()?;
+
+    let Ok(data) = entry.file_type() else {
+        return None;
+    };
+    let path = entry.path();
+
+    if ignore_file(&path, &data, is_dot_file, walk_data) {
+        return None;
+    }
     let is_symlink = data.is_symlink();
 
     // If the entry is a directory we'll spawn off a new task to walk it.
@@ -370,7 +410,7 @@ fn process_entry<'scope>(
         pending.pending.fetch_add(1, AtomicOrdering::Relaxed);
 
         let child = Arc::new(PendingDir {
-            dir: entry.path(),
+            dir: path,
             depth: pending.depth + 1,
             is_symlink,
             parent: Some(pending.clone()),
@@ -381,21 +421,14 @@ fn process_entry<'scope>(
         return None;
     }
 
-    let node = build_node(
-        entry.path(),
+    build_node(
+        path,
         vec![],
         is_symlink,
         data.is_file(),
         pending.depth,
         walk_data,
-    );
-
-    let prog_data = &walk_data.progress_data;
-    prog_data.num_files.fetch_add(1, ORDERING);
-    if let Some(ref n) = node {
-        prog_data.total_file_size.fetch_add(n.size, ORDERING);
-    }
-    node
+    )
 }
 
 // Iteratively bubbles completions up the parent chain, taking exactly one
@@ -493,13 +526,11 @@ mod tests {
 
     #[cfg(test)]
     fn create_node() -> Node {
-        Node {
+        Node::File(crate::node::FileNode {
             name: PathBuf::new(),
             size: 10,
-            children: vec![],
             inode_device: Some((5, 6)),
-            depth: 0,
-        }
+        })
     }
 
     #[cfg(test)]
@@ -508,8 +539,8 @@ mod tests {
         let indicator = PIndicator::build_me();
         WalkData {
             ignore_directories: HashSet::new(),
-            filter_regex: &[],
-            invert_filter_regex: &[],
+            filter_regex: None,
+            invert_filter_regex: None,
             allowed_filesystems: HashSet::new(),
             filter_modified_time: Some((Operator::GreaterThan, 0)),
             filter_accessed_time: Some((Operator::GreaterThan, 0)),
@@ -563,29 +594,23 @@ mod tests {
     fn test_total_ordering_of_sort_by_inode() {
         use std::str::FromStr;
 
-        let a = Node {
+        let a = Node::File(crate::node::FileNode {
             name: PathBuf::from_str("a").unwrap(),
             size: 0,
-            children: vec![],
             inode_device: Some((3, 66310)),
-            depth: 0,
-        };
+        });
 
-        let b = Node {
+        let b = Node::File(crate::node::FileNode {
             name: PathBuf::from_str("b").unwrap(),
             size: 0,
-            children: vec![],
             inode_device: None,
-            depth: 0,
-        };
+        });
 
-        let c = Node {
+        let c = Node::File(crate::node::FileNode {
             name: PathBuf::from_str("c").unwrap(),
             size: 0,
-            children: vec![],
             inode_device: Some((1, 66310)),
-            depth: 0,
-        };
+        });
 
         assert_eq!(sort_by_inode(&a, &b), Ordering::Greater);
         assert_eq!(sort_by_inode(&a, &c), Ordering::Greater);
@@ -602,20 +627,20 @@ mod tests {
         let mut stack: Vec<&Node> = vec![node];
         while let Some(n) = stack.pop() {
             count += 1;
-            stack.extend(n.children.iter());
+            stack.extend(n.children().iter());
         }
         count
     }
 
     #[cfg(test)]
     fn max_depth(node: &Node) -> usize {
-        let mut max = node.depth;
+        let mut max = node.depth();
         let mut stack: Vec<&Node> = vec![node];
         while let Some(n) = stack.pop() {
-            if n.depth > max {
-                max = n.depth;
+            if n.depth() > max {
+                max = n.depth();
             }
-            stack.extend(n.children.iter());
+            stack.extend(n.children().iter());
         }
         max
     }
@@ -665,7 +690,7 @@ mod tests {
 
         let result = walk_it(roots, &walkdata);
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].children.len(), N);
+        assert_eq!(result[0].children().len(), N);
         assert_eq!(count_nodes(&result[0]), N + 1);
     }
 

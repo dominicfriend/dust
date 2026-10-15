@@ -19,7 +19,6 @@ use dir_walker::WalkData;
 use display::InitialDisplayData;
 use filter::AggregateData;
 use progress::PIndicator;
-use regex::Error;
 use std::collections::HashSet;
 use std::env;
 use std::fs::{read, read_to_string};
@@ -37,12 +36,14 @@ use dir_walker::walk_it;
 use display_node::OUTPUT_TYPE;
 use filter::get_biggest;
 use filter_type::get_all_file_types;
-use regex::Regex;
+use regex::RegexSet;
 use std::cmp::max;
 use std::path::PathBuf;
 use terminal_size::{Height, Width, terminal_size};
 use utils::get_filesystem_devices;
 use utils::simplify_dir_names;
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 static DEFAULT_NUMBER_OF_LINES: usize = 30;
 static DEFAULT_TERMINAL_WIDTH: usize = 80;
@@ -100,17 +101,18 @@ fn get_width_of_terminal() -> usize {
         .unwrap_or(DEFAULT_TERMINAL_WIDTH)
 }
 
-fn get_regex_value(maybe_value: Option<&Vec<String>>) -> Vec<Regex> {
-    maybe_value
-        .unwrap_or(&Vec::new())
-        .iter()
-        .map(|reg| {
-            Regex::new(reg).unwrap_or_else(|err| {
-                eprintln!("Ignoring bad value for regex {err:?}");
-                process::exit(1)
-            })
-        })
-        .collect()
+fn get_regex_set(maybe_value: Option<&Vec<String>>) -> Option<RegexSet> {
+    let values = maybe_value?;
+    if values.is_empty() {
+        return None;
+    }
+    match RegexSet::new(values) {
+        Ok(set) => Some(set),
+        Err(err) => {
+            eprintln!("Ignoring bad value for regex {err:?}");
+            process::exit(1)
+        }
+    }
 }
 
 fn main() {
@@ -143,8 +145,35 @@ fn main() {
 
     let summarize_file_types = options.file_types;
 
-    let filter_regexs = get_regex_value(options.filter.as_ref());
-    let invert_filter_regexs = get_regex_value(options.invert_filter.as_ref());
+    let filter_regex = get_regex_set(options.filter.as_ref());
+
+    let mut invert_filter_patterns = options.invert_filter.clone().unwrap_or_default();
+    if let Some(ref val) = options.ignore_all_in_file {
+        match read_to_string(val) {
+            Ok(content) => {
+                for line in content.lines() {
+                    if !line.is_empty() {
+                        invert_filter_patterns.push(line.to_string());
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("Ignoring bad value for regex {err:?}");
+                process::exit(1);
+            }
+        }
+    }
+    let invert_filter_regex = if !invert_filter_patterns.is_empty() {
+        match RegexSet::new(&invert_filter_patterns) {
+            Ok(set) => Some(set),
+            Err(err) => {
+                eprintln!("Ignoring bad value for regex {err:?}");
+                process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
 
     let terminal_width: usize = match options.terminal_width {
         Some(val) => val,
@@ -182,24 +211,6 @@ fn main() {
         None => vec![],
     };
 
-    let ignore_from_file_result = match options.ignore_all_in_file {
-        Some(ref val) => read_to_string(val)
-            .unwrap()
-            .lines()
-            .map(Regex::new)
-            .collect::<Vec<Result<Regex, Error>>>(),
-        None => vec![],
-    };
-    let ignore_from_file = ignore_from_file_result
-        .into_iter()
-        .filter_map(|x| x.ok())
-        .collect::<Vec<Regex>>();
-
-    let invert_filter_regexs = invert_filter_regexs
-        .into_iter()
-        .chain(ignore_from_file)
-        .collect::<Vec<Regex>>();
-
     let by_filecount = options.filecount;
     let by_filetime = config.get_filetime(&options);
     let limit_filesystem = config.get_limit_filesystem(&options);
@@ -213,10 +224,23 @@ fn main() {
 
     let simplified_dirs = simplify_dir_names(&target_dirs);
 
-    let ignored_full_path: HashSet<PathBuf> = ignore_directories
-        .into_iter()
-        .flat_map(|x| simplified_dirs.iter().map(move |d| d.join(&x)))
-        .collect();
+    let cwd = std::env::current_dir().ok();
+    let mut ignored_full_path: HashSet<PathBuf> = HashSet::new();
+    for x in ignore_directories {
+        if x.is_absolute() {
+            if let Some(ref cwd) = cwd {
+                if let Ok(rel) = x.strip_prefix(cwd) {
+                    ignored_full_path.insert(rel.to_path_buf());
+                }
+            }
+            ignored_full_path.insert(x);
+        } else {
+            for d in simplified_dirs.iter() {
+                ignored_full_path.insert(d.join(&x));
+            }
+            ignored_full_path.insert(x);
+        }
+    }
 
     let output_format = config.get_output_format(&options);
 
@@ -244,10 +268,12 @@ fn main() {
     let filter_accessed_time = config.get_accessed_time_operator(&options);
     let filter_changed_time = config.get_changed_time_operator(&options);
 
+    let using_a_filter = filter_regex.is_some() || invert_filter_regex.is_some();
+
     let walk_data = WalkData {
         ignore_directories: ignored_full_path,
-        filter_regex: &filter_regexs,
-        invert_filter_regex: &invert_filter_regexs,
+        filter_regex: filter_regex.as_ref(),
+        invert_filter_regex: invert_filter_regex.as_ref(),
         allowed_filesystems,
         filter_modified_time,
         filter_accessed_time,
@@ -282,7 +308,7 @@ fn main() {
                     only_file: config.get_only_file(&options),
                     number_of_lines,
                     depth,
-                    using_a_filter: !filter_regexs.is_empty() || !invert_filter_regexs.is_empty(),
+                    using_a_filter,
                     short_paths: !config.get_full_paths(&options),
                 };
                 get_biggest(

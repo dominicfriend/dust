@@ -36,11 +36,11 @@ pub fn get_biggest(
         let size = if by_filetime.is_some() {
             top_level_nodes
                 .iter()
-                .map(|node| node.size)
+                .map(|node| node.size())
                 .max()
                 .unwrap_or(0)
         } else {
-            top_level_nodes.iter().map(|node| node.size).sum()
+            top_level_nodes.iter().map(|node| node.size()).sum()
         };
 
         let nodes = handle_duplicate_top_level_names(top_level_nodes, display_data.short_paths);
@@ -55,13 +55,13 @@ pub fn get_biggest(
 }
 
 fn total_node_builder(size: u64, children: Vec<Node>) -> Node {
-    Node {
+    Node::Dir(Box::new(crate::node::DirNode {
         name: PathBuf::from("(total)"),
         size,
         children,
         inode_device: None,
         depth: 0,
-    }
+    }))
 }
 
 pub fn fill_remaining_lines<'a>(
@@ -78,10 +78,10 @@ pub fn fill_remaining_lines<'a>(
             Some(line) => {
                 // If we are not doing only_file OR if we are doing
                 // only_file and it has no children (ie is a file not a dir)
-                if !display_data.only_file || line.children.is_empty() {
-                    allowed_nodes.insert(line.name.as_path(), line);
+                if !display_data.only_file || line.is_file() {
+                    allowed_nodes.insert(line.name(), line);
                 }
-                if !keep_collapsed.contains(&line.name) {
+                if !keep_collapsed.contains(line.name()) {
                     heap = add_children(&display_data, line, heap);
                 }
             }
@@ -101,7 +101,7 @@ fn add_children<'a>(
     file_or_folder: &'a Node,
     heap: BinaryHeap<&'a Node>,
 ) -> BinaryHeap<&'a Node> {
-    if display_data.depth > file_or_folder.depth {
+    if display_data.depth > file_or_folder.depth() {
         always_add_children(display_data, file_or_folder, heap)
     } else {
         heap
@@ -115,15 +115,15 @@ fn always_add_children<'a>(
 ) -> BinaryHeap<&'a Node> {
     heap.extend(
         file_or_folder
-            .children
+            .children()
             .iter()
             .filter(|c| match display_data.min_size {
-                Some(ms) => c.size > ms as u64,
-                None => !display_data.using_a_filter || c.name.is_file() || c.size > 0,
+                Some(ms) => c.size() > ms as u64,
+                None => !display_data.using_a_filter || c.is_file() || c.size() > 0,
             })
             .filter(|c| {
                 if display_data.only_dir {
-                    c.name.is_dir()
+                    c.is_dir()
                 } else {
                     true
                 }
@@ -135,9 +135,9 @@ fn always_add_children<'a>(
 // Finds children of current, if in allowed_nodes adds them as children to new DisplayNode
 fn recursive_rebuilder(allowed_nodes: &HashMap<&Path, &Node>, current: &Node) -> DisplayNode {
     let new_children: Vec<_> = current
-        .children
+        .children()
         .iter()
-        .filter(|c| allowed_nodes.contains_key(c.name.as_path()))
+        .filter(|c| allowed_nodes.contains_key(c.name()))
         .map(|c| recursive_rebuilder(allowed_nodes, c))
         .collect();
 
@@ -149,8 +149,8 @@ fn flat_rebuilder(allowed_nodes: HashMap<&Path, &Node>, current: &Node) -> Displ
     let new_children: Vec<DisplayNode> = allowed_nodes
         .into_values()
         .map(|v| DisplayNode {
-            name: v.name.clone(),
-            size: v.size,
+            name: v.name().to_path_buf(),
+            size: v.size(),
             children: vec![],
         })
         .collect::<Vec<DisplayNode>>();
@@ -160,8 +160,8 @@ fn flat_rebuilder(allowed_nodes: HashMap<&Path, &Node>, current: &Node) -> Displ
 fn build_display_node(mut new_children: Vec<DisplayNode>, current: &Node) -> DisplayNode {
     new_children.sort_by(|lhs, rhs| lhs.cmp(rhs).reverse());
     DisplayNode {
-        name: current.name.clone(),
-        size: current.size,
+        name: current.name().to_path_buf(),
+        size: current.size(),
         children: new_children,
     }
 }
@@ -169,7 +169,7 @@ fn build_display_node(mut new_children: Vec<DisplayNode>, current: &Node) -> Dis
 fn names_have_dup(top_level_nodes: &Vec<Node>) -> bool {
     let mut stored = HashSet::new();
     for node in top_level_nodes {
-        let name = get_printable_name(&node.name, true);
+        let name = get_printable_name(node.name(), true);
         if stored.contains(&name) {
             return true;
         }
@@ -189,7 +189,7 @@ fn handle_duplicate_top_level_names(top_level_nodes: Vec<Node>, short_paths: boo
             let mut newer = vec![];
 
             for node in new_top_nodes.iter() {
-                let mut folders = node.name.iter().rev();
+                let mut folders = node.name().iter().rev();
                 // Get parent folder (if second time round get grandparent and so on)
                 for _ in 0..dir_walk_up_count {
                     folders.next();
@@ -198,14 +198,9 @@ fn handle_duplicate_top_level_names(top_level_nodes: Vec<Node>, short_paths: boo
                     // Add (parent_name) to path of Node
                     Some(data) => {
                         let parent = encode_u8(data.as_encoded_bytes());
-                        let current_node = node.name.display();
-                        let n = Node {
-                            name: PathBuf::from(format!("{current_node}({parent})")),
-                            size: node.size,
-                            children: node.children.clone(),
-                            inode_device: node.inode_device,
-                            depth: node.depth,
-                        };
+                        let current_node = node.name().display();
+                        let mut n = node.clone();
+                        *n.name_mut() = PathBuf::from(format!("{current_node}({parent})"));
                         newer.push(n)
                     }
                     // Node does not have a parent

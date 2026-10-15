@@ -5,15 +5,104 @@ use crate::utils::is_filtered_out_due_to_invert_regex;
 use crate::utils::is_filtered_out_due_to_regex;
 
 use std::cmp::Ordering;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Eq, Clone)]
-pub struct Node {
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct FileNode {
+    pub name: PathBuf,
+    pub size: u64,
+    pub inode_device: Option<(u64, u64)>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct DirNode {
     pub name: PathBuf,
     pub size: u64,
     pub children: Vec<Node>,
     pub inode_device: Option<(u64, u64)>,
     pub depth: usize,
+}
+
+#[derive(Debug, Eq, Clone)]
+pub enum Node {
+    File(FileNode),
+    Dir(Box<DirNode>),
+}
+
+impl Node {
+    #[inline]
+    pub fn name(&self) -> &Path {
+        match self {
+            Node::File(f) => &f.name,
+            Node::Dir(d) => &d.name,
+        }
+    }
+
+    #[inline]
+    pub fn name_mut(&mut self) -> &mut PathBuf {
+        match self {
+            Node::File(f) => &mut f.name,
+            Node::Dir(d) => &mut d.name,
+        }
+    }
+
+    #[inline]
+    pub fn size(&self) -> u64 {
+        match self {
+            Node::File(f) => f.size,
+            Node::Dir(d) => d.size,
+        }
+    }
+
+    #[inline]
+    pub fn set_size(&mut self, size: u64) {
+        match self {
+            Node::File(f) => f.size = size,
+            Node::Dir(d) => d.size = size,
+        }
+    }
+
+    #[inline]
+    pub fn children(&self) -> &[Node] {
+        match self {
+            Node::File(_) => &[],
+            Node::Dir(d) => &d.children,
+        }
+    }
+
+    #[inline]
+    pub fn children_mut(&mut self) -> Option<&mut Vec<Node>> {
+        match self {
+            Node::File(_) => None,
+            Node::Dir(d) => Some(&mut d.children),
+        }
+    }
+
+    #[inline]
+    pub fn inode_device(&self) -> Option<(u64, u64)> {
+        match self {
+            Node::File(f) => f.inode_device,
+            Node::Dir(d) => d.inode_device,
+        }
+    }
+
+    #[inline]
+    pub fn depth(&self) -> usize {
+        match self {
+            Node::File(_) => 0,
+            Node::Dir(d) => d.depth,
+        }
+    }
+
+    #[inline]
+    pub fn is_file(&self) -> bool {
+        matches!(self, Node::File(_))
+    }
+
+    #[inline]
+    pub fn is_dir(&self) -> bool {
+        matches!(self, Node::Dir(_))
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -80,28 +169,35 @@ pub fn build_node(
             data.0
         };
 
-        Node {
-            name: dir,
-            size,
-            children,
-            inode_device,
-            depth,
+        if is_file && children.is_empty() {
+            Node::File(FileNode {
+                name: dir,
+                size,
+                inode_device,
+            })
+        } else {
+            Node::Dir(Box::new(DirNode {
+                name: dir,
+                size,
+                children,
+                inode_device,
+                depth,
+            }))
         }
     })
 }
 
 impl PartialEq for Node {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.size == other.size && self.children == other.children
+        self.size() == other.size() && self.name() == other.name()
     }
 }
 
 impl Ord for Node {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.size
-            .cmp(&other.size)
-            .then_with(|| self.name.cmp(&other.name))
-            .then_with(|| self.children.cmp(&other.children))
+        self.size()
+            .cmp(&other.size())
+            .then_with(|| self.name().cmp(other.name()))
     }
 }
 

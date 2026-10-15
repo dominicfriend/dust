@@ -43,6 +43,7 @@ sysinfo = "0.39"
 ctrlc = "3"
 chrono = "0.4"
 rustc-hash = "2"
+mimalloc = { version = "0.1.52", default-features = false }
 
 [target.'cfg(not(target_has_atomic = "64"))'.dependencies]
 portable-atomic = "1.4"
