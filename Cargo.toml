@@ -1,13 +1,12 @@
 [package]
 name = "du-dust"
 description = "A more intuitive version of du"
-version = "1.2.6"
+version = "1.2.8"
 authors = ["bootandy <bootandy@gmail.com>", "nebkor <code@ardent.nebcorp.com>"]
 edition = "2024"
 readme = "README.md"
 
 documentation = "https://github.com/bootandy/dust"
-homepage = "https://github.com/bootandy/dust"
 repository = "https://github.com/bootandy/dust"
 
 keywords = ["du", "command-line", "disk", "disk-usage"]
@@ -39,7 +38,6 @@ regex = "1"
 config-file = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sysinfo = "0.39"
 ctrlc = "3"
 chrono = "0.4"
 rustc-hash = "2"

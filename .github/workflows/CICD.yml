@@ -47,7 +47,7 @@ jobs:
         job:
           # { os, target, cargo-options, features, use-cross, toolchain }
           - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu, use-cross: use-cross }
-          - { os: ubuntu-24.04-riscv, target: riscv64gc-unknown-linux-gnu }
+          - { os: ubuntu-latest, target: riscv64gc-unknown-linux-gnu, use-cross: use-cross }
           - { os: ubuntu-latest, target: aarch64-unknown-linux-musl, use-cross: use-cross }
           - { os: ubuntu-latest, target: arm-unknown-linux-gnueabihf, use-cross: use-cross }
           - { os: ubuntu-latest, target: arm-unknown-linux-musleabi, use-cross: use-cross }
@@ -61,9 +61,28 @@ jobs:
           - { os: windows-latest, target: x86_64-pc-windows-gnu }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
           - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-gnullvm }
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Windows ARM64 GNU-family linker
+        if: matrix.job.target == 'aarch64-pc-windows-gnullvm'
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          update: true
+          install: mingw-w64-clang-aarch64-clang
+      - name: Expose Windows ARM64 GNU-family linker
+        if: matrix.job.target == 'aarch64-pc-windows-gnullvm'
+        shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          echo "$env:MSYS2_LOCATION\clangarm64\bin" >> $env:GITHUB_PATH
+          echo "CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=$env:MSYS2_LOCATION\clangarm64\bin\clang.exe" >> $env:GITHUB_ENV
+          # Link libunwind statically so the release does not need MSYS2's libunwind.dll.
+          echo "CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS=-C target-feature=+crt-static" >> $env:GITHUB_ENV
       - name: Install any prerequisites
         shell: bash
         run: |
@@ -101,11 +120,11 @@ jobs:
           CARGO_USE_CROSS="true"
           case '${{ matrix.job.use-cross }}' in ''|0|f|false|n|no) CARGO_USE_CROSS="" ;; esac
 
-          # Cross-compiled Linux arm/aarch64 binaries can't be executed on the x86_64 build hosts.
+          # Cross-compiled Linux arm/aarch64/riscv64gc binaries can't be executed on the x86_64 build hosts.
           JOB_DO_TESTING="true"
           CARGO_TEST_OPTIONS=""
           case ${{ matrix.job.target }} in
-            arm-unknown-linux-*|aarch64-unknown-linux-*) JOB_DO_TESTING="" ; CARGO_TEST_OPTIONS="--bin ${PROJECT_NAME}" ;;
+            arm-unknown-linux-*|aarch64-unknown-linux-*|riscv64gc-unknown-linux-*) JOB_DO_TESTING="" ; CARGO_TEST_OPTIONS="--bin ${PROJECT_NAME}" ;;
           esac
 
           # strip executable?
@@ -113,7 +132,7 @@ jobs:
           case ${{ matrix.job.target }} in
             arm-unknown-linux-gnueabihf) STRIP="arm-linux-gnueabihf-strip" ;;
             aarch64-unknown-linux-gnu) STRIP="aarch64-linux-gnu-strip" ;;
-            *-pc-windows-msvc|aarch64-unknown-linux-musl|arm-unknown-linux-musleabi) STRIP="" ;;
+            *-pc-windows-msvc|*-pc-windows-gnullvm|aarch64-unknown-linux-musl|arm-unknown-linux-musleabi|riscv64gc-unknown-linux-gnu) STRIP="" ;;
           esac
 
           {

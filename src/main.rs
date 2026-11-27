@@ -24,6 +24,7 @@ use std::env;
 use std::fs::{read, read_to_string};
 use std::io;
 use std::io::Read;
+use std::io::Write;
 use std::panic;
 use std::process;
 use std::sync::Arc;
@@ -147,33 +148,19 @@ fn main() {
 
     let filter_regex = get_regex_set(options.filter.as_ref());
 
-    let mut invert_filter_patterns = options.invert_filter.clone().unwrap_or_default();
+    let mut invert_filter_patterns = config.get_invert_filter(&options).unwrap_or_default();
     if let Some(ref val) = options.ignore_all_in_file {
-        match read_to_string(val) {
-            Ok(content) => {
-                for line in content.lines() {
-                    if !line.is_empty() {
-                        invert_filter_patterns.push(line.to_string());
-                    }
-                }
-            }
-            Err(err) => {
-                eprintln!("Ignoring bad value for regex {err:?}");
-                process::exit(1);
+        let content = read_to_string(val).unwrap_or_else(|err| {
+            eprintln!("Failed to read file {val}: {err}");
+            process::exit(1);
+        });
+        for line in content.lines() {
+            if !line.is_empty() {
+                invert_filter_patterns.push(line.to_string());
             }
         }
     }
-    let invert_filter_regex = if !invert_filter_patterns.is_empty() {
-        match RegexSet::new(&invert_filter_patterns) {
-            Ok(set) => Some(set),
-            Err(err) => {
-                eprintln!("Ignoring bad value for regex {err:?}");
-                process::exit(1);
-            }
-        }
-    } else {
-        None
-    };
+    let invert_filter_regex = get_regex_set(Some(&invert_filter_patterns));
 
     let terminal_width: usize = match options.terminal_width {
         Some(val) => val,
@@ -202,7 +189,7 @@ fn main() {
         config.get_force_colors(&options),
     );
 
-    let ignore_directories = match options.ignore_directory {
+    let ignore_directories = match config.get_ignore_directory(&options) {
         Some(ref values) => values
             .iter()
             .map(PathBuf::from)
@@ -270,6 +257,15 @@ fn main() {
 
     let using_a_filter = filter_regex.is_some() || invert_filter_regex.is_some();
 
+    // Precompute whether any filter flag is active so the walker's hot path
+    // can skip `ignore_file` entirely on a default walk.
+    let has_any_filter = !ignored_full_path.is_empty()
+        || !allowed_filesystems.is_empty()
+        || filter_modified_time.is_some()
+        || filter_accessed_time.is_some()
+        || filter_changed_time.is_some()
+        || using_a_filter;
+
     let walk_data = WalkData {
         ignore_directories: ignored_full_path,
         filter_regex: filter_regex.as_ref(),
@@ -285,6 +281,7 @@ fn main() {
         follow_links,
         progress_data: indicator.data.clone(),
         errors: errors_for_rayon,
+        has_any_filter,
     };
 
     let threads_to_use = config.get_threads(&options);
@@ -351,8 +348,9 @@ fn print_output(
     terminal_width: usize,
 ) {
     let output_format = config.get_output_format(&options);
+    let mut out = io::stdout().lock();
 
-    if config.get_output_json(&options) {
+    let result = if config.get_output_json(&options) {
         OUTPUT_TYPE.with(|wrapped| {
             if by_filecount {
                 wrapped.replace("count".to_string());
@@ -360,7 +358,9 @@ fn print_output(
                 wrapped.replace(output_format);
             }
         });
-        println!("{}", serde_json::to_string(&tree).unwrap());
+        serde_json::to_writer(&mut out, &tree)
+            .map_err(io::Error::from)
+            .and_then(|()| writeln!(out))
     } else {
         let idd = InitialDisplayData {
             short_paths: !config.get_full_paths(&options),
@@ -380,7 +380,19 @@ fn print_output(
             config.get_no_bars(&options),
             terminal_width,
             config.get_skip_total(&options),
+            &mut out,
         )
+    };
+
+    if let Err(err) = result.and_then(|()| out.flush()) {
+        // The consumer can close the pipe before we finish printing
+        // (e.g. `dust | head`). Exit quietly instead of panicking on a
+        // rayon worker thread. On Windows, ERROR_NO_DATA (os error 232)
+        // also maps to ErrorKind::BrokenPipe.
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            process::exit(0);
+        }
+        panic!("failed printing to stdout: {err}");
     }
 }
 

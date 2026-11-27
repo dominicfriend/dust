@@ -8,10 +8,11 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use stfu8::encode_u8;
 
-use chrono::{DateTime, Local, TimeZone, Utc};
+use chrono::{Local, MappedLocalTime, TimeZone, Utc};
 use std::cmp::max;
 use std::cmp::min;
 use std::fs;
+use std::io::{self, Write};
 use std::iter::repeat_n;
 use std::path::Path;
 use thousands::Separable;
@@ -131,7 +132,8 @@ pub fn draw_it(
     no_percent_bars: bool,
     terminal_width: usize,
     skip_total: bool,
-) {
+    out: &mut impl Write,
+) -> io::Result<()> {
     let num_chars_needed_on_left_most = if idd.by_filecount {
         let max_size = root_node.size;
         max_size.separate_with_commas().chars().count()
@@ -173,7 +175,7 @@ pub fn draw_it(
     };
 
     if !skip_total {
-        display_node(root_node, &draw_data, true, true);
+        display_node(root_node, &draw_data, true, true, out)
     } else {
         for (count, c) in root_node
             .get_children_from_node(draw_data.display_data.initial.is_reversed)
@@ -181,8 +183,9 @@ pub fn draw_it(
         {
             let is_biggest = display_data.is_biggest(count, root_node.num_siblings());
             let was_i_last = display_data.is_last(count, root_node.num_siblings());
-            display_node(c, &draw_data, is_biggest, was_i_last);
+            display_node(c, &draw_data, is_biggest, was_i_last, out)?;
         }
+        Ok(())
     }
 }
 
@@ -220,7 +223,13 @@ fn find_longest_dir_name(
         .fold(longest, max)
 }
 
-fn display_node(node: &DisplayNode, draw_data: &DrawData, is_biggest: bool, is_last: bool) {
+fn display_node(
+    node: &DisplayNode,
+    draw_data: &DrawData,
+    is_biggest: bool,
+    is_last: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
     // hacky way of working out how deep we are in the tree
     let indent = draw_data.get_new_indent(!node.children.is_empty(), is_last);
     let level = ((indent.chars().count() - 1) / 2) - 1;
@@ -229,7 +238,7 @@ fn display_node(node: &DisplayNode, draw_data: &DrawData, is_biggest: bool, is_l
     let to_print = format_string(node, &indent, &bar_text, is_biggest, draw_data.display_data);
 
     if !draw_data.display_data.initial.is_reversed {
-        println!("{to_print}")
+        writeln!(out, "{to_print}")?
     }
 
     let dd = DrawData {
@@ -246,12 +255,13 @@ fn display_node(node: &DisplayNode, draw_data: &DrawData, is_biggest: bool, is_l
     {
         let is_biggest = dd.display_data.is_biggest(count, num_siblings);
         let was_i_last = dd.display_data.is_last(count, num_siblings);
-        display_node(c, &dd, is_biggest, was_i_last);
+        display_node(c, &dd, is_biggest, was_i_last, out)?;
     }
 
     if draw_data.display_data.initial.is_reversed {
-        println!("{to_print}")
+        writeln!(out, "{to_print}")?
     }
+    Ok(())
 }
 
 fn clean_indentation_string(s: &str) -> String {
@@ -403,8 +413,14 @@ fn get_pretty_size(node: &DisplayNode, is_biggest: bool, display_data: &DisplayD
 }
 
 fn get_pretty_file_modified_time(timestamp: i64) -> String {
-    let datetime: DateTime<Utc> = Utc.timestamp_opt(timestamp, 0).unwrap();
-
+    let datetime = match Utc.timestamp_opt(timestamp, 0) {
+        MappedLocalTime::Single(dt) => dt,
+        MappedLocalTime::Ambiguous(dt, _) => dt,
+        MappedLocalTime::None => {
+            // Fallback gracefully instead of panicking
+            Utc.timestamp_opt(0, 0).unwrap()
+        }
+    };
     let local_datetime = datetime.with_timezone(&Local);
 
     local_datetime.format("%Y-%m-%dT%H:%M:%S").to_string()
@@ -481,7 +497,13 @@ pub fn human_readable_number(size: u64, output_str: &str) -> String {
                 let marker = thousand.pow((units.len() - i) as u32);
                 if size >= marker {
                     if size / marker < 10 {
-                        return format!("{:.1}{}", (size as f32 / marker as f32), u);
+                        let value = format!("{:.1}", (size as f32 / marker as f32));
+                        // {:.1} rounds 9.95 to 9.99 up to "10.0": show that as a
+                        // two-digit size like the branch below.
+                        if value == "10.0" {
+                            return format!("10{u}");
+                        }
+                        return format!("{value}{u}");
                     } else {
                         return format!("{}{}", (size / marker), u);
                     }
@@ -631,6 +653,11 @@ mod tests {
     fn test_human_readable_number_si() {
         assert_eq!(human_readable_number(1024 * 100, ""), "100Ki");
         assert_eq!(human_readable_number(1024 * 100, "si"), "102K");
+        // 9.95Ki to 9.99Ki round up to ten: no decimal place, like 10Ki.
+        assert_eq!(human_readable_number(1024 * 10 - 1, ""), "10Ki");
+        assert_eq!(human_readable_number(10189, ""), "10Ki");
+        assert_eq!(human_readable_number(10188, ""), "9.9Ki");
+        assert_eq!(human_readable_number(9999, "si"), "10K");
     }
 
     // Refer to https://en.wikipedia.org/wiki/Byte#Multiple-byte_units

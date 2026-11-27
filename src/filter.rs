@@ -122,11 +122,11 @@ fn always_add_children<'a>(
                 None => !display_data.using_a_filter || c.is_file() || c.size() > 0,
             })
             .filter(|c| {
-                if display_data.only_dir {
-                    c.is_dir()
-                } else {
-                    true
-                }
+                // Node::is_dir() checks the in-memory variant without touching the
+                // filesystem, so renamed duplicate top-level dirs (e.g. "dup_name(dave)")
+                // are preserved without a disk stat. Note: do not check c.depth() == 0
+                // here because Node::File::depth() returns 0.
+                !display_data.only_dir || c.is_dir()
             }),
     );
     heap

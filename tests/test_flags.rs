@@ -77,6 +77,22 @@ fn test_mtime_filter_uses_unix_timestamp() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_json_output_with_non_utf8_file_name() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let bad_name = temp_dir.path().join(OsStr::from_bytes(b"bad\xffname"));
+    if std::fs::write(bad_name, b"x").is_err() {
+        return;
+    }
+
+    let output = build_command(vec![OsStr::new("-j"), temp_dir.path().as_os_str()]);
+    serde_json::from_str::<serde_json::Value>(&output).unwrap();
+    assert!(output.contains("bad\u{FFFD}name"));
+}
+
 // We can at least test the file names are there
 #[test]
 pub fn test_basic_output() {
@@ -156,6 +172,25 @@ pub fn test_ignore_all_in_file() {
     ]);
     assert!(output.contains(" test_dir_hidden_entries"));
     assert!(!output.contains(".secret"));
+}
+
+#[test]
+pub fn test_ignore_all_in_file_rejects_invalid_regex() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let ignore_file = temp_dir.path().join("ignore");
+    std::fs::write(&ignore_file, "[secret\n^other$\n").unwrap();
+
+    let mut cmd = cargo_bin_cmd!("dust");
+    cmd.arg("-P")
+        .arg("-I")
+        .arg(&ignore_file)
+        .arg("tests/test_dir_hidden_entries/");
+    let finished = cmd.output().unwrap();
+
+    assert_eq!(finished.status.code(), Some(1));
+    let stderr = str::from_utf8(&finished.stderr).unwrap();
+    assert!(stderr.contains("Ignoring bad value for regex"), "{stderr}");
+    assert!(stderr.contains("[secret"), "{stderr}");
 }
 
 #[test]
@@ -448,4 +483,17 @@ pub fn test_handle_duplicate_names() {
     assert!(output.contains("ci"));
     assert!(output.contains("dup_name"));
     assert!(!output.contains("test_dir_matching"));
+}
+
+#[test]
+pub fn test_handle_duplicate_names_only_dir() {
+    // Duplicate top level names are renamed to e.g. "dup_name(dave)", which is
+    // not a real path, so --only-dir must not check those names on disk
+    let output = build_command(vec![
+        "-D",
+        "tests/test_dir_matching/dave/dup_name",
+        "tests/test_dir_matching/andy/dup_name",
+    ]);
+    assert!(output.contains("andy"), "{output}");
+    assert!(output.contains("dave"), "{output}");
 }

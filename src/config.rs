@@ -41,6 +41,8 @@ pub struct Config {
     pub number_of_lines: Option<usize>,
     pub files_from: Option<String>,
     pub collapse: Option<Vec<String>>,
+    pub ignore_directory: Option<Vec<String>>,
+    pub invert_filter: Option<Vec<String>>,
 }
 
 impl Config {
@@ -187,6 +189,22 @@ impl Config {
             options.collapse.clone()
         }
     }
+
+    pub fn get_ignore_directory(&self, options: &Cli) -> Option<Vec<String>> {
+        if options.ignore_directory.is_none() {
+            self.ignore_directory.clone()
+        } else {
+            options.ignore_directory.clone()
+        }
+    }
+
+    pub fn get_invert_filter(&self, options: &Cli) -> Option<Vec<String>> {
+        if options.invert_filter.is_none() {
+            self.invert_filter.clone()
+        } else {
+            options.invert_filter.clone()
+        }
+    }
 }
 
 fn get_current_date_epoch_seconds() -> i64 {
@@ -197,6 +215,7 @@ fn get_current_date_epoch_seconds() -> i64 {
     let current_date_time = current_date.and_hms_opt(0, 0, 0).unwrap();
     Local
         .from_local_datetime(&current_date_time)
+        .earliest()
         .unwrap()
         .timestamp()
 }
@@ -227,32 +246,33 @@ fn get_filter_time_operator(
 }
 
 fn convert_min_size(input: &str) -> Option<usize> {
-    let re = Regex::new(r"([0-9]+)(\w*)").unwrap();
+    let re = Regex::new(r"^([0-9]+)(\w*)$").unwrap();
 
     if let Some(cap) = re.captures(input) {
         let (_, [digits, letters]) = cap.extract();
 
-        // Failure to parse should be impossible due to regex match
-        let digits_as_usize: Option<usize> = digits.parse().ok();
-
-        match digits_as_usize {
-            Some(parsed_digits) => {
-                let number_format = get_number_format(&letters.to_lowercase());
-                match number_format {
-                    Some((multiple, _)) => Some(parsed_digits * (multiple as usize)),
-                    None => {
-                        if letters.is_empty() {
-                            Some(parsed_digits)
-                        } else {
-                            eprintln!("Ignoring invalid min-size: {input}");
-                            None
-                        }
-                    }
+        let parsed = digits.parse::<usize>().ok().and_then(|parsed_digits| {
+            if letters.is_empty() {
+                Some(parsed_digits)
+            } else {
+                match get_number_format(&letters.to_lowercase()) {
+                    Some((multiple, _)) => usize::try_from(multiple)
+                        .ok()
+                        .and_then(|multiple| parsed_digits.checked_mul(multiple)),
+                    None => None,
                 }
             }
-            None => None,
+        });
+
+        match parsed {
+            Some(min_size) => Some(min_size),
+            None => {
+                eprintln!("Ignoring invalid min-size: {input}");
+                None
+            }
         }
     } else {
+        eprintln!("Ignoring invalid min-size: {input}");
         None
     }
 }
@@ -352,6 +372,19 @@ mod tests {
         assert_eq!(convert_min_size("10M"), Some(10 * 1024usize.pow(2)));
         assert_eq!(convert_min_size("10Mb"), Some(10 * 1000usize.pow(2)));
         assert_eq!(convert_min_size("2Gi"), Some(2 * 1024usize.pow(3)));
+        assert_eq!(convert_min_size("1.5M"), None);
+        assert_eq!(convert_min_size("1 M"), None);
+        assert_eq!(convert_min_size("-5"), None);
+
+        // Values too large to represent must not panic or silently wrap:
+        // they are rejected like any other invalid value.
+        // ("99999999T" overflows the u64 multiplication on 64-bit targets, and
+        // its multiplier does not fit a 32-bit usize; "18446744073709551616"
+        // is 2^64, which fits no usize.)
+        assert_eq!(convert_min_size("99999999T"), None);
+        assert_eq!(convert_min_size("18446744073709551616"), None);
+        // The largest representable value is accepted on any target.
+        assert_eq!(convert_min_size(&usize::MAX.to_string()), Some(usize::MAX));
     }
 
     #[test]
