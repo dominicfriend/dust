@@ -132,47 +132,53 @@ The standard system memory allocator suffered from lock contention and heap frag
 ---
 
 ## 9. Leverage DirEntry::metadata() and Eliminate Duplicate Stat Syscalls
-**Status**: Planned  
+**Status**: Partially Implemented (2026-11-27)  
 **Impact**: High  
 **Primary Files**: [src/dir_walker.rs](file:///Users/dominicfriend/github/dust/src/dir_walker.rs), [src/platform.rs](file:///Users/dominicfriend/github/dust/src/platform.rs), [src/node.rs](file:///Users/dominicfriend/github/dust/src/node.rs)
 
 ### Problem
-1. In [process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs), the walker has access to `entry: &DirEntry`. For leaf files, it calls [build_node](file:///Users/dominicfriend/github/dust/src/node.rs) which calls `get_metadata(&dir, ...)`, triggering `path.symlink_metadata()`.
+1. In [process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs), the walker has access to `entry: &DirEntry`. For leaf files, it calls [build_node](file:///Users/dominicfriend/github/dust/src/node.rs#L132-L152) which calls `get_metadata(&dir, ...)`, triggering `path.symlink_metadata()`.
    * **Windows**: Rust std’s `entry.metadata()` executes **zero system calls** because the metadata (`WIN32_FIND_DATAW`) is already cached in memory during directory iteration. Calling `path.symlink_metadata()` triggers a redundant `GetFileAttributesExW` syscall for every file.
    * **Unix**: `entry.metadata()` uses `fstatat(dirfd, filename, AT_SYMLINK_NOFOLLOW)` relative to the parent directory descriptor, eliminating full-path ancestor traversal in the kernel VFS dentry cache.
-2. When filters like `--filter-modified-time`, `--filter-accessed-time`, or `--limit-filesystem` are active, [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) calls `get_metadata(path, ...)`, and then [build_node](file:///Users/dominicfriend/github/dust/src/node.rs) calls `get_metadata` a *second time* for the same entry, doubling filesystem operations per file.
+2. When filters like `--filter-modified-time`, `--filter-accessed-time`, or `--limit-filesystem` are active, [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) previously called `get_metadata(path, ...)`, and then [build_node](file:///Users/dominicfriend/github/dust/src/node.rs#L132-L152) called `get_metadata` a *second time* for the same entry, doubling filesystem operations per file.
 
-### Proposed Solution
-1. Extract metadata directly from `entry.metadata()` during [process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs).
-2. Pass pre-queried metadata into [build_node](file:///Users/dominicfriend/github/dust/src/node.rs) instead of re-statting the path.
+### Implemented (2026-11-27, via upstream `v1.2.8` sync)
+1. **Per-directory stat caching**: `walk_dir` stats each directory once, extracts `MetadataTuple` via `tuple_from_metadata` into `PendingDir::cached_metadata` (`OnceLock<Option<MetadataTuple>>`), and passes it to `build_node` in `finalize_chain` (eliminating 1 `stat` per directory).
+2. **Single-stat filter threading**: `process_entry` checks `filter_needs_metadata(walk_data)` and threads a single pre-fetched `MetadataTuple` through `ignore_file` and `build_node` when `-x` / `-M` / `-A` / `-y` filters are active.
+3. **Zero-stat Unix `--filecount` (`-f`) fast path**: When `-f` is active without `-L` or metadata filters, `process_entry` synthesizes `(entry.ino(), parent_dev)` using `DirEntry::ino()` and the parent directory's cached `dev` without calling `stat`.
+
+### Remaining (Planned)
+* Extract metadata directly from `entry.metadata()` during [process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) for regular leaf files (zero syscalls on Windows via `WIN32_FIND_DATAW`; `fstatat(dirfd, ...)` on Unix) instead of calling `path.symlink_metadata()` inside `get_metadata`.
 
 ---
 
 ## 10. Fast-Path Bypass & FxHashSet for Ignored Directories
-**Status**: Planned  
+**Status**: Partially Implemented (2026-11-27)  
 **Impact**: Medium  
-**Primary Files**: [src/dir_walker.rs](file:///Users/dominicfriend/github/dust/src/dir_walker.rs)
+**Primary Files**: [src/dir_walker.rs](file:///Users/dominicfriend/github/dust/src/dir_walker.rs), [src/main.rs](file:///Users/dominicfriend/github/dust/src/main.rs)
 
 ### Problem
-* [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) calls [is_ignored_path](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) for every entry.
-* `walk_data.ignore_directories` is a standard `std::collections::HashSet<PathBuf>`. When `-X / --ignore-directory` is not passed (the common case), the set is empty, but `walk_data.ignore_directories.contains(path)` still computes a SipHash over the bytes of every leaf path in the scan.
+* [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) was called for every entry, and `is_ignored_path` probed `walk_data.ignore_directories` (`std::collections::HashSet<PathBuf>`) even when `-X / --ignore-directory` was not passed, computing SipHash over leaf paths.
 
-### Proposed Solution
-1. Add an immediate early exit: `if walk_data.ignore_directories.is_empty() { return false; }`.
-2. Convert `ignore_directories` to [`FxHashSet`](https://crates.io/crates/rustc-hash) so that when ignore directories are active, hashing small paths avoids cryptographic hash overhead.
+### Implemented (2026-11-27, via upstream `v1.2.8` sync)
+1. Precomputed `WalkData::has_any_filter` in [src/main.rs](file:///Users/dominicfriend/github/dust/src/main.rs) so `process_entry` skips `ignore_file` entirely on default walks.
+2. Guarded `is_ignored_path` inside `ignore_file` with `if !walk_data.ignore_directories.is_empty()` so empty ignore sets never hash or probe even when other filters are active.
+
+### Remaining (Planned)
+* Convert `WalkData::ignore_directories` from `std::collections::HashSet<PathBuf>` to [`FxHashSet`](https://crates.io/crates/rustc-hash)`<PathBuf>` so path lookups avoid SipHash overhead when `-X` / `ignore-directory` is active.
 
 ---
 
-## 11. Eliminate Redundant Regex Evaluation in build_node
+## 11. Eliminate Redundant Regex Evaluation in node_from_tuple / build_node
 **Status**: Planned  
 **Impact**: Low–Medium  
-**Primary Files**: [src/node.rs](file:///Users/dominicfriend/github/dust/src/node.rs)
+**Primary Files**: [src/node.rs](file:///Users/dominicfriend/github/dust/src/node.rs#L154-L207)
 
 ### Problem
-[process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) already checks `is_filtered_out_due_to_regex` and `is_filtered_out_due_to_invert_regex` in [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs). Any file that fails regex filtering is discarded before calling [build_node](file:///Users/dominicfriend/github/dust/src/node.rs). Inside [build_node](file:///Users/dominicfriend/github/dust/src/node.rs), the regex sets are re-evaluated against `&dir`, which is redundant for files.
+[process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) already checks `is_filtered_out_due_to_regex` and `is_filtered_out_due_to_invert_regex` in [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs). Any file that fails regex filtering is discarded before calling [build_node](file:///Users/dominicfriend/github/dust/src/node.rs#L132-L152). Inside [node_from_tuple](file:///Users/dominicfriend/github/dust/src/node.rs#L154-L207) (called by `build_node`), the regex sets are re-evaluated against `&dir`, which is redundant for files.
 
 ### Proposed Solution
-Guard or bypass the regex evaluation inside [build_node](file:///Users/dominicfriend/github/dust/src/node.rs) for leaf files where regex filtering has already executed.
+Guard or bypass the regex evaluation inside [node_from_tuple](file:///Users/dominicfriend/github/dust/src/node.rs#L154-L207) for leaf files where regex filtering has already executed.
 
 ---
 
@@ -222,4 +228,7 @@ Add `panic = "abort"` to `[profile.release]` in [Cargo.toml](file:///Users/domin
 
 ### Implementation (2026-10-15)
 Ran `cargo update` and verified that all 26 updated minor/patch dependencies (`clap`, `clap_complete`, `rustc-hash`, `rustix`, `libc`, `crossbeam`, `serde_json`, `syn`, etc.) build cleanly and pass the full test suite across both host and `x86_64-unknown-linux-gnu` targets.
+
+### Implementation (2026-11-27, via upstream `v1.2.8` sync)
+Synced with `upstream/master` (`v1.2.8`): removed unused `sysinfo`, updated [Cargo.lock](file:///Users/dominicfriend/github/dust/Cargo.lock) to upstream `v1.2.8` crate versions plus `mimalloc v0.1.52`, and verified the full test suite and builds across both host and `x86_64-unknown-linux-gnu` targets.
 

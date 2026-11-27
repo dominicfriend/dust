@@ -14,6 +14,8 @@
   * [`nu-ansi-term`](https://crates.io/crates/nu-ansi-term) and [`lscolors`](https://crates.io/crates/lscolors) for color output
   * [`unicode-width`](https://crates.io/crates/unicode-width) for multi-byte column alignment
 * **Hashing**: [`rustc-hash`](https://crates.io/crates/rustc-hash) (`FxHashSet`) for fast primitive key hashing
+* **Global Allocator**: [`mimalloc`](https://crates.io/crates/mimalloc) (`MiMalloc` configured in [src/main.rs](file:///Users/dominicfriend/github/dust/src/main.rs#L46-L47)) for low-contention multi-threaded allocations
+* **Regex & Time**: [`regex`](https://crates.io/crates/regex) (`RegexSet` for single-pass pattern filtering) and [`chrono`](https://crates.io/crates/chrono) (filetime formatting and timestamp filtering)
 * **Configuration**: [`config-file`](https://crates.io/crates/config-file) and [`serde`](https://crates.io/crates/serde) for TOML/YAML configuration parsing
 
 ---
@@ -24,18 +26,18 @@ The core implementation lives in [`src/`](file:///Users/dominicfriend/github/dus
 
 | Module | Description |
 |---|---|
-| [src/main.rs](file:///Users/dominicfriend/github/dust/src/main.rs) | Application entry point: parses CLI arguments, initializes Ctrl-C handler and Rayon thread pool, invokes traversal, triggers filtering, and renders output. |
+| [src/main.rs](file:///Users/dominicfriend/github/dust/src/main.rs) | Application entry point: configures `mimalloc` global allocator, parses CLI arguments, compiles `RegexSet` filters and precomputes `has_any_filter`, initializes Ctrl-C handler and Rayon thread pool, invokes traversal, triggers filtering, and streams output to locked stdout with clean broken-pipe handling. |
 | [src/cli.rs](file:///Users/dominicfriend/github/dust/src/cli.rs) | Defines the [`Cli`](file:///Users/dominicfriend/github/dust/src/cli.rs#L11) struct with clap attributes for all command-line options and flags. |
-| [src/config.rs](file:///Users/dominicfriend/github/dust/src/config.rs) | Loads configuration files (`~/.config/dust/config.toml`) and merges them with command-line flags. |
-| [src/dir_walker.rs](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) | Multi-threaded filesystem traversal engine using `rayon::scope` and `PendingDir`. Handles inode deduplication and permission error recording. |
-| [src/node.rs](file:///Users/dominicfriend/github/dust/src/node.rs) | Defines the [`Node`](file:///Users/dominicfriend/github/dust/src/node.rs#L11-L17) tree struct representing files and directories (`name`, `size`, `children`, `inode_device`, `depth`). |
-| [src/platform.rs](file:///Users/dominicfriend/github/dust/src/platform.rs) | Platform-specific metadata query logic (Unix 512-byte block calculations vs. Windows file time conversion and reparse point handling). |
-| [src/filter.rs](file:///Users/dominicfriend/github/dust/src/filter.rs) | Uses a [`BinaryHeap<&Node>`](file:///Users/dominicfriend/github/dust/src/filter.rs#L29) in [`get_biggest`](file:///Users/dominicfriend/github/dust/src/filter.rs#L23) to select the top $N$ largest entries fitting the terminal height. |
+| [src/config.rs](file:///Users/dominicfriend/github/dust/src/config.rs) | Loads configuration files (`~/.config/dust/config.toml`) and merges them with command-line flags (including `ignore-directory`, `invert-filter`, overflow/partial-match validation for `min-size`, and ambiguous local midnight handling). |
+| [src/dir_walker.rs](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) | Multi-threaded filesystem traversal engine using `rayon::scope` and `PendingDir` with `OnceLock`-cached directory `MetadataTuple`, `has_any_filter` fast path, `filter_needs_metadata` single-stat threading, Unix `--filecount` `d_ino` zero-stat fast path, `PAR_ITER_THRESHOLD = 128`, batched progress updates, in-place inode deduplication ([`clean_inodes_in_place`](file:///Users/dominicfriend/github/dust/src/dir_walker.rs#L151)), and permission error recording. |
+| [src/node.rs](file:///Users/dominicfriend/github/dust/src/node.rs) | Defines the compact [`Node`](file:///Users/dominicfriend/github/dust/src/node.rs#L27-L30) enum (`Node::File(`[`FileNode`](file:///Users/dominicfriend/github/dust/src/node.rs#L11-L15)`)` / `Node::Dir(Box<`[`DirNode`](file:///Users/dominicfriend/github/dust/src/node.rs#L18-L24)`>)`) with inline accessors, non-recursive `PartialEq`/`Ord`, and [`build_node`](file:///Users/dominicfriend/github/dust/src/node.rs#L132-L152) / [`node_from_tuple`](file:///Users/dominicfriend/github/dust/src/node.rs#L154-L207) accepting cached `MetadataTuple`s. |
+| [src/platform.rs](file:///Users/dominicfriend/github/dust/src/platform.rs) | Platform-specific metadata query logic defining [`MetadataTuple`](file:///Users/dominicfriend/github/dust/src/platform.rs#L17), syscall-free [`tuple_from_metadata`](file:///Users/dominicfriend/github/dust/src/platform.rs#L38) (Unix 512-byte block calculations vs. Windows file time conversion and reparse point handling), and Windows [`get_volume_serial`](file:///Users/dominicfriend/github/dust/src/platform.rs#L86) for `-x / --limit-filesystem`. |
+| [src/filter.rs](file:///Users/dominicfriend/github/dust/src/filter.rs) | Uses a [`BinaryHeap<&Node>`](file:///Users/dominicfriend/github/dust/src/filter.rs#L29) in [`get_biggest`](file:///Users/dominicfriend/github/dust/src/filter.rs#L23) to select the top $N$ largest entries fitting the terminal height, using in-memory `Node::is_dir()` / `Node::is_file()` checks (so renamed duplicate top-level directories work under `-D` without disk stats). |
 | [src/filter_type.rs](file:///Users/dominicfriend/github/dust/src/filter_type.rs) | Aggregates disk usage by file extension / file type when `--file-types` (`-t`) is enabled. |
-| [src/display.rs](file:///Users/dominicfriend/github/dust/src/display.rs) | Draws tree lines, formatted byte strings, percent bars (`█`), and screen-reader accessible columns. |
-| [src/display_node.rs](file:///Users/dominicfriend/github/dust/src/display_node.rs) | Intermediate representation of nodes prepared for rendering. |
-| [src/progress.rs](file:///Users/dominicfriend/github/dust/src/progress.rs) | Progress spinner, atomic counters ([`PAtomicInfo`](file:///Users/dominicfriend/github/dust/src/progress.rs#L59)), and error tracking ([`RuntimeErrors`](file:///Users/dominicfriend/github/dust/src/progress.rs#L77)). |
-| [src/utils.rs](file:///Users/dominicfriend/github/dust/src/utils.rs) | Path normalization, directory simplification ([`simplify_dir_names`](file:///Users/dominicfriend/github/dust/src/utils.rs#L11)), and regex evaluation. |
+| [src/display.rs](file:///Users/dominicfriend/github/dust/src/display.rs) | Draws tree lines, formatted byte strings (rounding `9.95`–`9.99` cleanly to `10`), percent bars (`█`), and screen-reader accessible columns, streaming to `&mut impl Write` (`io::Result<()>`) with `MappedLocalTime` timestamp handling. |
+| [src/display_node.rs](file:///Users/dominicfriend/github/dust/src/display_node.rs) | Intermediate representation of nodes prepared for rendering and lossy UTF-8 JSON serialization (`to_string_lossy()` so non-UTF-8 filenames do not panic in `-j` mode). |
+| [src/progress.rs](file:///Users/dominicfriend/github/dust/src/progress.rs) | Progress spinner with rolling-window files/sec rate estimator ([`RateEstimator`](file:///Users/dominicfriend/github/dust/src/progress.rs#L87)), atomic counters ([`PAtomicInfo`](file:///Users/dominicfriend/github/dust/src/progress.rs#L59)), and error tracking ([`RuntimeErrors`](file:///Users/dominicfriend/github/dust/src/progress.rs#L77)). |
+| [src/utils.rs](file:///Users/dominicfriend/github/dust/src/utils.rs) | Path normalization, directory simplification ([`simplify_dir_names`](file:///Users/dominicfriend/github/dust/src/utils.rs#L9)), platform-gated `get_filesystem_devices`, and `RegexSet` evaluation. |
 
 ---
 
@@ -44,13 +46,19 @@ The core implementation lives in [`src/`](file:///Users/dominicfriend/github/dus
 1. **Flat / Non-Recursive Traversal**:
    Directory traversal in [src/dir_walker.rs](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) is non-recursive. Each directory gets a `PendingDir` task spawned into a `rayon::scope`. Descendants hold an `Arc` to their parent and decrement atomic counters when completed. This ensures $O(1)$ stack usage regardless of directory depth and prevents stack overflows on deeply nested directory trees.
 2. **Inode Deduplication**:
-   To prevent double-counting hard links, inode and device ID pairs `(u64, u64)` are tracked in an `FxHashSet`. Hard links with previously seen inodes are stripped during tree cleaning unless `--apparent-size` is requested.
-3. **Quiet Permission Failures**:
+   To prevent double-counting hard links, inode and device ID pairs `(u64, u64)` are tracked in an `FxHashSet`. Hard links with previously seen inodes are stripped in place via [`clean_inodes_in_place`](file:///Users/dominicfriend/github/dust/src/dir_walker.rs#L151) unless `--apparent-size` is requested.
+3. **Compact `Node` Enum & `depth()` Invariant**:
+   `Node::File(FileNode)` omits `children` and `depth` to reduce leaf memory usage, and `Node::depth()` returns `0` for files. Filtering code (e.g., `-D / --only-dir` in [src/filter.rs](file:///Users/dominicfriend/github/dust/src/filter.rs)) must use `Node::is_dir()` / `Node::is_file()` rather than checking `depth() == 0`.
+4. **Single-Stat Traversal & Cached Metadata**:
+   `walk_dir` stats each directory once into `PendingDir::cached_metadata`, `process_entry` threads `MetadataTuple` through `ignore_file` to `build_node` when `filter_needs_metadata` is true, `has_any_filter` bypasses `ignore_file` on default walks, and Unix `--filecount` mode synthesizes `(entry.ino(), parent_dev)` with zero per-file stat syscalls when `-L` and metadata filters are off.
+5. **Broken-Pipe & Non-UTF-8 Output Safety**:
+   Output writes through a locked stdout handle and exits `0` quietly on `ErrorKind::BrokenPipe`; JSON output uses `to_string_lossy()` for non-UTF-8 paths.
+6. **Quiet Permission Failures**:
    Unlike standard `du` which can flood stdout/stderr with permission errors, `dust` collects access errors into [`RuntimeErrors`](file:///Users/dominicfriend/github/dust/src/progress.rs#L77) and displays at most one summary warning by default (or full details if `--print-errors` is passed).
-4. **Build-Time Generation**:
+7. **Build-Time Generation**:
    [build.rs](file:///Users/dominicfriend/github/dust/build.rs) automatically regenerates man pages in [man-page/](file:///Users/dominicfriend/github/dust/man-page) and completion scripts in [completions/](file:///Users/dominicfriend/github/dust/completions) for Bash, Zsh, Fish, and PowerShell on every build.
-5. **Always Build `x86_64-unknown-linux-gnu`**:
-   Whenever building or verifying code changes, always build an `x86_64-unknown-linux-gnu` version too to guarantee Linux GNU compatibility.
+8. **Always Build `x86_64-unknown-linux-gnu`**:
+   Whenever building or verifying code changes, always build an `x86_64-unknown-linux-gnu` version too to guarantee Linux GNU compatibility ([.cargo/config.toml](file:///Users/dominicfriend/github/dust/.cargo/config.toml) configures the `x86_64-unknown-linux-gnu-gcc` linker).
 
 ---
 
@@ -91,4 +99,4 @@ The core implementation lives in [`src/`](file:///Users/dominicfriend/github/dus
 
 ## 5. Performance Improvements Documentation
 
-For a list of identified performance optimization opportunities (reducing redundant syscalls, optimizing parallel scheduling granularity, in-place tree cleaning, and memory footprint reductions), see [IMPROVEMENTS.md](file:///Users/dominicfriend/github/dust/IMPROVEMENTS.md).
+For the full list of implemented optimizations and remaining planned performance opportunities (syscall elimination, `FxHashSet` ignore directories, `Box<Path>` leaf names, and release profile tuning), see [IMPROVEMENTS.md](file:///Users/dominicfriend/github/dust/IMPROVEMENTS.md).
