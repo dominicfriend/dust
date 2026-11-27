@@ -4,8 +4,8 @@ use crate::display::get_printable_name;
 use crate::display_node::DisplayNode;
 use crate::node::FileTime;
 use crate::node::Node;
+use rustc_hash::FxHashMap;
 use std::collections::BinaryHeap;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -70,7 +70,7 @@ pub fn fill_remaining_lines<'a>(
     display_data: AggregateData,
     keep_collapsed: HashSet<PathBuf>,
 ) -> DisplayNode {
-    let mut allowed_nodes = HashMap::new();
+    let mut allowed_nodes: FxHashMap<&Path, &Node> = FxHashMap::default();
 
     while allowed_nodes.len() < display_data.number_of_lines {
         let line = heap.pop();
@@ -133,7 +133,7 @@ fn always_add_children<'a>(
 }
 
 // Finds children of current, if in allowed_nodes adds them as children to new DisplayNode
-fn recursive_rebuilder(allowed_nodes: &HashMap<&Path, &Node>, current: &Node) -> DisplayNode {
+fn recursive_rebuilder(allowed_nodes: &FxHashMap<&Path, &Node>, current: &Node) -> DisplayNode {
     let new_children: Vec<_> = current
         .children()
         .iter()
@@ -145,7 +145,7 @@ fn recursive_rebuilder(allowed_nodes: &HashMap<&Path, &Node>, current: &Node) ->
 }
 
 // Applies all allowed nodes as children to current node
-fn flat_rebuilder(allowed_nodes: HashMap<&Path, &Node>, current: &Node) -> DisplayNode {
+fn flat_rebuilder(allowed_nodes: FxHashMap<&Path, &Node>, current: &Node) -> DisplayNode {
     let new_children: Vec<DisplayNode> = allowed_nodes
         .into_values()
         .map(|v| DisplayNode {
@@ -200,7 +200,7 @@ fn handle_duplicate_top_level_names(top_level_nodes: Vec<Node>, short_paths: boo
                         let parent = encode_u8(data.as_encoded_bytes());
                         let current_node = node.name().display();
                         let mut n = node.clone();
-                        *n.name_mut() = PathBuf::from(format!("{current_node}({parent})"));
+                        n.set_name(PathBuf::from(format!("{current_node}({parent})")));
                         newer.push(n)
                     }
                     // Node does not have a parent

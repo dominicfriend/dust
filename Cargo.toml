@@ -24,6 +24,7 @@ path = "src/main.rs"
 codegen-units = 1
 lto = true
 strip = true
+panic = "abort"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

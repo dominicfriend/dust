@@ -33,6 +33,24 @@ pub fn get_metadata<P: AsRef<Path>>(
     }
 }
 
+/// Extract metadata from a `DirEntry`, using `fstatat(dirfd, ...)` instead of
+/// resolving the full path when `follow_links` is false.
+#[cfg(target_family = "unix")]
+pub fn get_entry_metadata(
+    entry: &fs::DirEntry,
+    path: &Path,
+    use_apparent_size: bool,
+    follow_links: bool,
+) -> Option<MetadataTuple> {
+    if follow_links {
+        return get_metadata(path, use_apparent_size, true);
+    }
+    entry
+        .metadata()
+        .ok()
+        .and_then(|md| tuple_from_metadata(&md, use_apparent_size))
+}
+
 /// Extract the data tuple from an already-fetched `Metadata`, no syscall.
 #[cfg(target_family = "unix")]
 pub fn tuple_from_metadata(
@@ -207,6 +225,27 @@ pub fn get_metadata<P: AsRef<Path>>(
         Ok(ref md) => tuple_from_metadata(md, use_apparent_size)
             .or_else(|| get_metadata_expensive(path, use_apparent_size)),
         _ => get_metadata_expensive(path, use_apparent_size),
+    }
+}
+
+/// Extract metadata from a `DirEntry`, avoiding a separate path lookup when
+/// possible. On Windows, `entry.metadata()` uses the cached `WIN32_FIND_DATAW`
+/// with zero syscalls for regular files and falls back to `get_metadata` when
+/// needed (e.g., followed links or sparse/OneDrive entries).
+#[cfg(target_family = "windows")]
+pub fn get_entry_metadata(
+    entry: &fs::DirEntry,
+    path: &Path,
+    use_apparent_size: bool,
+    follow_links: bool,
+) -> Option<MetadataTuple> {
+    if follow_links {
+        return get_metadata(path, use_apparent_size, true);
+    }
+    match entry.metadata() {
+        Ok(ref md) => tuple_from_metadata(md, use_apparent_size)
+            .or_else(|| get_metadata(path, use_apparent_size, false)),
+        Err(_) => get_metadata(path, use_apparent_size, false),
     }
 }
 

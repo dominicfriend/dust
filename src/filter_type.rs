@@ -107,7 +107,7 @@ mod tests {
 
     fn file_node(name: &str, size: u64) -> Node {
         Node::File(crate::node::FileNode {
-            name: PathBuf::from(name),
+            name: PathBuf::from(name).into_boxed_path(),
             size,
             inode_device: None,
         })

@@ -132,92 +132,88 @@ The standard system memory allocator suffered from lock contention and heap frag
 ---
 
 ## 9. Leverage DirEntry::metadata() and Eliminate Duplicate Stat Syscalls
-**Status**: Partially Implemented (2026-11-27)  
-**Impact**: High  
+**Status**: Implemented (2026-11-27)<br>
+**Impact**: High<br>
 **Primary Files**: [src/dir_walker.rs](file:///Users/dominicfriend/github/dust/src/dir_walker.rs), [src/platform.rs](file:///Users/dominicfriend/github/dust/src/platform.rs), [src/node.rs](file:///Users/dominicfriend/github/dust/src/node.rs)
 
 ### Problem
-1. In [process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs), the walker has access to `entry: &DirEntry`. For leaf files, it calls [build_node](file:///Users/dominicfriend/github/dust/src/node.rs#L132-L152) which calls `get_metadata(&dir, ...)`, triggering `path.symlink_metadata()`.
+1. In [process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs#L436-L560), the walker has access to `entry: &DirEntry`. For leaf files, it previously passed `None` into [build_node](file:///Users/dominicfriend/github/dust/src/node.rs#L133-L153), which called `get_metadata(&dir, ...)` and triggered `path.symlink_metadata()`.
    * **Windows**: Rust std’s `entry.metadata()` executes **zero system calls** because the metadata (`WIN32_FIND_DATAW`) is already cached in memory during directory iteration. Calling `path.symlink_metadata()` triggers a redundant `GetFileAttributesExW` syscall for every file.
    * **Unix**: `entry.metadata()` uses `fstatat(dirfd, filename, AT_SYMLINK_NOFOLLOW)` relative to the parent directory descriptor, eliminating full-path ancestor traversal in the kernel VFS dentry cache.
-2. When filters like `--filter-modified-time`, `--filter-accessed-time`, or `--limit-filesystem` are active, [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) previously called `get_metadata(path, ...)`, and then [build_node](file:///Users/dominicfriend/github/dust/src/node.rs#L132-L152) called `get_metadata` a *second time* for the same entry, doubling filesystem operations per file.
+2. When filters like `--filter-modified-time`, `--filter-accessed-time`, or `--limit-filesystem` were active, [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs#L245-L314) previously called `get_metadata(path, ...)`, and then [build_node](file:///Users/dominicfriend/github/dust/src/node.rs#L133-L153) called `get_metadata` a *second time* for the same entry, doubling filesystem operations per file.
 
-### Implemented (2026-11-27, via upstream `v1.2.8` sync)
-1. **Per-directory stat caching**: `walk_dir` stats each directory once, extracts `MetadataTuple` via `tuple_from_metadata` into `PendingDir::cached_metadata` (`OnceLock<Option<MetadataTuple>>`), and passes it to `build_node` in `finalize_chain` (eliminating 1 `stat` per directory).
-2. **Single-stat filter threading**: `process_entry` checks `filter_needs_metadata(walk_data)` and threads a single pre-fetched `MetadataTuple` through `ignore_file` and `build_node` when `-x` / `-M` / `-A` / `-y` filters are active.
-3. **Zero-stat Unix `--filecount` (`-f`) fast path**: When `-f` is active without `-L` or metadata filters, `process_entry` synthesizes `(entry.ino(), parent_dev)` using `DirEntry::ino()` and the parent directory's cached `dev` without calling `stat`.
-
-### Remaining (Planned)
-* Extract metadata directly from `entry.metadata()` during [process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) for regular leaf files (zero syscalls on Windows via `WIN32_FIND_DATAW`; `fstatat(dirfd, ...)` on Unix) instead of calling `path.symlink_metadata()` inside `get_metadata`.
+### Implementation (2026-11-27)
+1. **Per-directory stat caching (via upstream `v1.2.8` sync)**: `walk_dir` stats each directory once, extracts `MetadataTuple` via [`tuple_from_metadata`](file:///Users/dominicfriend/github/dust/src/platform.rs#L56) into `PendingDir::cached_metadata` (`OnceLock<Option<MetadataTuple>>`), and passes it to `build_node` in `finalize_chain`.
+2. **Single-stat filter threading (via upstream `v1.2.8` sync)**: `process_entry` checks `filter_needs_metadata(walk_data)` and threads a single pre-fetched `MetadataTuple` through `ignore_file` and `build_node` when `-x` / `-M` / `-A` / `-y` filters are active.
+3. **Zero-stat Unix `--filecount` (`-f`) fast path (via upstream `v1.2.8` sync)**: When `-f` is active without `-L` or metadata filters, `process_entry` synthesizes `(entry.ino(), parent_dev)` using `DirEntry::ino()` and the parent directory's cached `dev` without calling `stat`.
+4. **`DirEntry::metadata()` for leaf files**: Added [`get_entry_metadata`](file:///Users/dominicfriend/github/dust/src/platform.rs#L39) in [src/platform.rs](file:///Users/dominicfriend/github/dust/src/platform.rs) (using `entry.metadata()` + `tuple_from_metadata` when `follow_links` is false, falling back to `get_metadata` for followed symlinks or Windows sparse/reparse entries) and wired [process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs#L436-L560) to use it for both filter-prefetch and default leaf-file node construction.
 
 ---
 
 ## 10. Fast-Path Bypass & FxHashSet for Ignored Directories
-**Status**: Partially Implemented (2026-11-27)  
-**Impact**: Medium  
+**Status**: Implemented (2026-11-27)<br>
+**Impact**: Medium<br>
 **Primary Files**: [src/dir_walker.rs](file:///Users/dominicfriend/github/dust/src/dir_walker.rs), [src/main.rs](file:///Users/dominicfriend/github/dust/src/main.rs)
 
 ### Problem
-* [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) was called for every entry, and `is_ignored_path` probed `walk_data.ignore_directories` (`std::collections::HashSet<PathBuf>`) even when `-X / --ignore-directory` was not passed, computing SipHash over leaf paths.
+* [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs#L245-L314) was called for every entry, and `is_ignored_path` probed `walk_data.ignore_directories` (`std::collections::HashSet<PathBuf>`) even when `-X / --ignore-directory` was not passed, computing SipHash over leaf paths.
 
-### Implemented (2026-11-27, via upstream `v1.2.8` sync)
-1. Precomputed `WalkData::has_any_filter` in [src/main.rs](file:///Users/dominicfriend/github/dust/src/main.rs) so `process_entry` skips `ignore_file` entirely on default walks.
-2. Guarded `is_ignored_path` inside `ignore_file` with `if !walk_data.ignore_directories.is_empty()` so empty ignore sets never hash or probe even when other filters are active.
-
-### Remaining (Planned)
-* Convert `WalkData::ignore_directories` from `std::collections::HashSet<PathBuf>` to [`FxHashSet`](https://crates.io/crates/rustc-hash)`<PathBuf>` so path lookups avoid SipHash overhead when `-X` / `ignore-directory` is active.
+### Implementation (2026-11-27)
+1. **Filter fast-path bypass (via upstream `v1.2.8` sync)**: Precomputed `WalkData::has_any_filter` in [src/main.rs](file:///Users/dominicfriend/github/dust/src/main.rs) so `process_entry` skips `ignore_file` entirely on default walks, and guarded `is_ignored_path` with `if !walk_data.ignore_directories.is_empty()`.
+2. **`FxHashSet` for ignored directories**: Converted `WalkData::ignore_directories` in [src/dir_walker.rs](file:///Users/dominicfriend/github/dust/src/dir_walker.rs#L39) and `ignored_full_path` in [src/main.rs](file:///Users/dominicfriend/github/dust/src/main.rs#L216) from `std::collections::HashSet<PathBuf>` to `FxHashSet<PathBuf>` to avoid SipHash overhead when `-X` / `ignore-directory` is active.
 
 ---
 
 ## 11. Eliminate Redundant Regex Evaluation in node_from_tuple / build_node
-**Status**: Planned  
-**Impact**: Low–Medium  
-**Primary Files**: [src/node.rs](file:///Users/dominicfriend/github/dust/src/node.rs#L154-L207)
+**Status**: Implemented (2026-11-27)<br>
+**Impact**: Low–Medium<br>
+**Primary Files**: [src/node.rs](file:///Users/dominicfriend/github/dust/src/node.rs#L155-L216)
 
 ### Problem
-[process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs) already checks `is_filtered_out_due_to_regex` and `is_filtered_out_due_to_invert_regex` in [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs). Any file that fails regex filtering is discarded before calling [build_node](file:///Users/dominicfriend/github/dust/src/node.rs#L132-L152). Inside [node_from_tuple](file:///Users/dominicfriend/github/dust/src/node.rs#L154-L207) (called by `build_node`), the regex sets are re-evaluated against `&dir`, which is redundant for files.
+[process_entry](file:///Users/dominicfriend/github/dust/src/dir_walker.rs#L436-L560) already checks `is_filtered_out_due_to_regex`, `is_filtered_out_due_to_invert_regex`, and file-time filters in [ignore_file](file:///Users/dominicfriend/github/dust/src/dir_walker.rs#L245-L314). Any file that fails filtering is discarded before calling [build_node](file:///Users/dominicfriend/github/dust/src/node.rs#L133-L153). Inside [node_from_tuple](file:///Users/dominicfriend/github/dust/src/node.rs#L155-L216) (called by `build_node`), those filters were re-evaluated redundantly for leaf files.
 
-### Proposed Solution
-Guard or bypass the regex evaluation inside [node_from_tuple](file:///Users/dominicfriend/github/dust/src/node.rs#L154-L207) for leaf files where regex filtering has already executed.
+### Implementation (2026-11-27)
+Guarded regex, invert-regex, `by_filecount`, and file-time filter checks inside [`node_from_tuple`](file:///Users/dominicfriend/github/dust/src/node.rs#L155-L216) with `!is_file`, skipping redundant filter evaluation for leaf files while preserving size-zeroing checks for directories (`is_file == false`).
 
 ---
 
 ## 12. Adopt FxHashMap in the Display Filtering Pipeline
-**Status**: Planned  
-**Impact**: Low–Medium  
+**Status**: Implemented (2026-11-27)<br>
+**Impact**: Low–Medium<br>
 **Primary Files**: [src/filter.rs](file:///Users/dominicfriend/github/dust/src/filter.rs)
 
 ### Problem
-[fill_remaining_lines](file:///Users/dominicfriend/github/dust/src/filter.rs) collects top-ranked nodes into `allowed_nodes: HashMap<&Path, &Node>`. As nodes are inserted and queried during tree rebuilding, standard SipHash is computed on `&Path` keys.
+[fill_remaining_lines](file:///Users/dominicfriend/github/dust/src/filter.rs#L67-L97) collected top-ranked nodes into `allowed_nodes: HashMap<&Path, &Node>`. As nodes were inserted and queried during tree rebuilding, standard SipHash was computed on `&Path` keys.
 
-### Proposed Solution
-Switch `allowed_nodes` to `FxHashMap<&Path, &Node>` to eliminate SipHash hashing overhead during display tree aggregation.
+### Implementation (2026-11-27)
+Switched `allowed_nodes` in [`fill_remaining_lines`](file:///Users/dominicfriend/github/dust/src/filter.rs#L67-L97), [`recursive_rebuilder`](file:///Users/dominicfriend/github/dust/src/filter.rs#L136), and [`flat_rebuilder`](file:///Users/dominicfriend/github/dust/src/filter.rs#L148) from `std::collections::HashMap` to `rustc_hash::FxHashMap<&Path, &Node>`.
 
 ---
 
 ## 13. Memory Footprint Reduction via Box<Path> for Leaf Nodes
-**Status**: Planned  
-**Impact**: Medium  
-**Primary Files**: [src/node.rs](file:///Users/dominicfriend/github/dust/src/node.rs)
+**Status**: Implemented (2026-11-27)<br>
+**Impact**: Medium<br>
+**Primary Files**: [src/node.rs](file:///Users/dominicfriend/github/dust/src/node.rs), [src/filter.rs](file:///Users/dominicfriend/github/dust/src/filter.rs)
 
 ### Problem
-[FileNode](file:///Users/dominicfriend/github/dust/src/node.rs) currently stores `name: PathBuf` (24 bytes: pointer, capacity, length). In large filesystems with millions of files, the unused capacity in `PathBuf` buffers consumes memory and increases allocator fragmentation.
+[FileNode](file:///Users/dominicfriend/github/dust/src/node.rs#L11-L15) previously stored `name: PathBuf` (24 bytes: pointer, capacity, length). In large filesystems with millions of files, the unused capacity in `PathBuf` buffers consumed memory and increased allocator fragmentation.
 
-### Proposed Solution
-Store `name: Box<Path>` in [FileNode](file:///Users/dominicfriend/github/dust/src/node.rs). `Box<Path>` requires only 16 bytes (pointer and length), saving 8 bytes per file on the struct itself and shrinking heap allocation to the exact length of the path.
+### Implementation (2026-11-27)
+1. Changed [`FileNode::name`](file:///Users/dominicfriend/github/dust/src/node.rs#L11-L15) from `PathBuf` to `Box<Path>` (reducing `FileNode` from 56 bytes to 48 bytes and `Node` from 64 bytes to 56 bytes on 64-bit targets, verified by [`test_compact_node_sizes`](file:///Users/dominicfriend/github/dust/src/node.rs#L244)).
+2. Replaced `Node::name_mut()` with [`Node::set_name`](file:///Users/dominicfriend/github/dust/src/node.rs#L42-L47) and updated `handle_duplicate_top_level_names` in [src/filter.rs](file:///Users/dominicfriend/github/dust/src/filter.rs#L203).
 
 ---
 
 ## 14. Abort on Panic in Release Profile
-**Status**: Planned  
-**Impact**: Low–Medium  
-**Primary Files**: [Cargo.toml](file:///Users/dominicfriend/github/dust/Cargo.toml)
+**Status**: Implemented (2026-11-27)<br>
+**Impact**: Low–Medium<br>
+**Primary Files**: [Cargo.toml](file:///Users/dominicfriend/github/dust/Cargo.toml#L23-L27)
 
 ### Problem
-Default unwinding landing pads add binary bloat and instruction-cache overhead in CLI tools where errors are handled via `Result` and fatal bugs can terminate immediately.
+Default unwinding landing pads added binary bloat and instruction-cache overhead in CLI tools where errors are handled via `Result` and fatal bugs can terminate immediately.
 
-### Proposed Solution
-Add `panic = "abort"` to `[profile.release]` in [Cargo.toml](file:///Users/dominicfriend/github/dust/Cargo.toml).
+### Implementation (2026-11-27)
+Added `panic = "abort"` to `[profile.release]` in [Cargo.toml](file:///Users/dominicfriend/github/dust/Cargo.toml#L23-L27), reducing stripped release binary size from `2.4M` to `2.1M` on macOS ARM64 (`target/release/dust`) and from `2.9M` to `2.7M` on Linux x86_64 (`target/x86_64-unknown-linux-gnu/release/dust`).
 
 ---
 

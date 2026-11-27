@@ -19,6 +19,7 @@ use dir_walker::WalkData;
 use display::InitialDisplayData;
 use filter::AggregateData;
 use progress::PIndicator;
+use rustc_hash::FxHashSet;
 use std::collections::HashSet;
 use std::env;
 use std::fs::{read, read_to_string};
@@ -212,13 +213,13 @@ fn main() {
     let simplified_dirs = simplify_dir_names(&target_dirs);
 
     let cwd = std::env::current_dir().ok();
-    let mut ignored_full_path: HashSet<PathBuf> = HashSet::new();
+    let mut ignored_full_path: FxHashSet<PathBuf> = FxHashSet::default();
     for x in ignore_directories {
         if x.is_absolute() {
-            if let Some(ref cwd) = cwd {
-                if let Ok(rel) = x.strip_prefix(cwd) {
-                    ignored_full_path.insert(rel.to_path_buf());
-                }
+            if let Some(ref cwd) = cwd
+                && let Ok(rel) = x.strip_prefix(cwd)
+            {
+                ignored_full_path.insert(rel.to_path_buf());
             }
             ignored_full_path.insert(x);
         } else {

@@ -26,7 +26,7 @@ use crate::node::build_node;
 use std::fs::DirEntry;
 
 use crate::node::FileTime;
-use crate::platform::{MetadataTuple, get_metadata, tuple_from_metadata};
+use crate::platform::{MetadataTuple, get_entry_metadata, tuple_from_metadata};
 
 #[derive(Debug)]
 pub enum Operator {
@@ -36,7 +36,7 @@ pub enum Operator {
 }
 
 pub struct WalkData<'a> {
-    pub ignore_directories: HashSet<PathBuf>,
+    pub ignore_directories: FxHashSet<PathBuf>,
     pub filter_regex: Option<&'a regex::RegexSet>,
     pub invert_filter_regex: Option<&'a regex::RegexSet>,
     pub allowed_filesystems: HashSet<u64>,
@@ -460,7 +460,7 @@ fn process_entry<'scope>(
     if walk_data.has_any_filter {
         if filter_needs_metadata(walk_data) {
             let follow_links = walk_data.follow_links && file_type.is_symlink();
-            prefetched = get_metadata(&path, walk_data.use_apparent_size, follow_links);
+            prefetched = get_entry_metadata(entry, &path, walk_data.use_apparent_size, follow_links);
         }
         if ignore_file(&path, file_type, prefetched.as_ref(), walk_data) {
             return None;
@@ -538,10 +538,20 @@ fn process_entry<'scope>(
         prefetched = Some((0, Some((entry.ino(), parent_dev)), (0, 0, 0)));
     }
 
+    let cached = match prefetched {
+        Some(t) => t,
+        None => get_entry_metadata(
+            entry,
+            &path,
+            walk_data.use_apparent_size,
+            walk_data.follow_links && is_symlink,
+        )?,
+    };
+
     build_node(
         path,
         vec![],
-        prefetched,
+        Some(cached),
         is_symlink,
         file_type.is_file(),
         pending.depth,
@@ -647,7 +657,7 @@ mod tests {
     #[cfg(test)]
     fn create_node() -> Node {
         Node::File(crate::node::FileNode {
-            name: PathBuf::new(),
+            name: PathBuf::new().into_boxed_path(),
             size: 10,
             inode_device: Some((5, 6)),
         })
@@ -658,7 +668,7 @@ mod tests {
         use crate::PIndicator;
         let indicator = PIndicator::build_me();
         WalkData {
-            ignore_directories: HashSet::new(),
+            ignore_directories: FxHashSet::default(),
             filter_regex: None,
             invert_filter_regex: None,
             allowed_filesystems: HashSet::new(),
@@ -716,19 +726,19 @@ mod tests {
         use std::str::FromStr;
 
         let a = Node::File(crate::node::FileNode {
-            name: PathBuf::from_str("a").unwrap(),
+            name: PathBuf::from_str("a").unwrap().into_boxed_path(),
             size: 0,
             inode_device: Some((3, 66310)),
         });
 
         let b = Node::File(crate::node::FileNode {
-            name: PathBuf::from_str("b").unwrap(),
+            name: PathBuf::from_str("b").unwrap().into_boxed_path(),
             size: 0,
             inode_device: None,
         });
 
         let c = Node::File(crate::node::FileNode {
-            name: PathBuf::from_str("c").unwrap(),
+            name: PathBuf::from_str("c").unwrap().into_boxed_path(),
             size: 0,
             inode_device: Some((1, 66310)),
         });
@@ -875,5 +885,53 @@ mod tests {
             "expected no_permissions to contain {locked:?}, got {:?}",
             errors.no_permissions
         );
+    }
+
+    #[test]
+    fn test_walk_with_filters_and_ignore_dirs() {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let kept_dir = tmp.path().join("kept");
+        let ignored_dir = tmp.path().join("ignored");
+        std::fs::create_dir_all(&kept_dir).unwrap();
+        std::fs::create_dir_all(&ignored_dir).unwrap();
+
+        let mut keep_rs = std::fs::File::create(kept_dir.join("keep.rs")).unwrap();
+        keep_rs.write_all(b"12345").unwrap();
+        let mut drop_txt = std::fs::File::create(kept_dir.join("drop.txt")).unwrap();
+        drop_txt.write_all(b"1234567890").unwrap();
+        let mut skip_rs = std::fs::File::create(kept_dir.join("skip.rs")).unwrap();
+        skip_rs.write_all(b"1234567890").unwrap();
+        let mut ignored_rs = std::fs::File::create(ignored_dir.join("ignored.rs")).unwrap();
+        ignored_rs.write_all(b"1234567890").unwrap();
+
+        let filter_set = regex::RegexSet::new([r"\.rs$"]).unwrap();
+        let invert_set = regex::RegexSet::new([r"skip\.rs$"]).unwrap();
+        let mut ignore_directories = FxHashSet::default();
+        ignore_directories.insert(ignored_dir);
+
+        let mut walkdata = create_walker(true);
+        walkdata.ignore_directories = ignore_directories;
+        walkdata.filter_regex = Some(&filter_set);
+        walkdata.invert_filter_regex = Some(&invert_set);
+        walkdata.filter_modified_time = None;
+        walkdata.filter_accessed_time = None;
+        walkdata.filter_changed_time = None;
+
+        let mut roots = HashSet::new();
+        roots.insert(tmp.path().to_path_buf());
+
+        let result = walk_it(roots, &walkdata);
+        assert_eq!(result.len(), 1);
+        let root_children = result[0].children();
+        assert_eq!(root_children.len(), 1);
+        assert_eq!(root_children[0].name(), kept_dir.as_path());
+        assert_eq!(root_children[0].children().len(), 1);
+        assert_eq!(
+            root_children[0].children()[0].name(),
+            kept_dir.join("keep.rs").as_path()
+        );
+        assert_eq!(root_children[0].children()[0].size(), 5);
     }
 }
