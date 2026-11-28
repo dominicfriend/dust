@@ -99,4 +99,5 @@ The core implementation lives in [`src/`](file:///Users/dominicfriend/github/dus
 
 ## 5. Performance Improvements Documentation
 
-For the full list of implemented optimizations (syscall elimination, `FxHashSet` ignore directories, `FxHashMap` display aggregation, `Box<Path>` leaf names, `mimalloc`, and `panic = "abort"` release profile tuning), see [IMPROVEMENTS.md](file:///Users/dominicfriend/github/dust/IMPROVEMENTS.md).
+* **Completed optimizations (#1–#15)**: See [COMPLETED_IMPROVEMENTS.md](file:///Users/dominicfriend/github/dust/COMPLETED_IMPROVEMENTS.md) (syscall elimination, `FxHashSet` ignore directories, `FxHashMap` display aggregation, `Box<Path>` leaf names, `mimalloc`, and `panic = "abort"` release profile tuning).
+* **Proposed future optimizations (#16–#23)**: See [IMPROVEMENTS.md](file:///Users/dominicfriend/github/dust/IMPROVEMENTS.md).
